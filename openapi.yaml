@@ -1,0 +1,280 @@
+openapi: 3.0.3
+info:
+  title: Convection Incident Correlator
+  version: 0.1.0
+  description: >
+    Event-correlation backend for severe-convection incident reports across
+    Heilongjiang, Jilin and Inner Mongolia. Coordinates are WGS84 with longitude
+    first then latitude; distances are in meters; timestamps are RFC 3339.
+    Automatic correlation only links reports within a 30-minute time window and a
+    fixed ground-distance threshold; both bounds are inclusive (a value exactly at
+    the threshold is correlatable). Manually split reports are permanently locked
+    against automatic re-merge. Every applied correlation stores the actual
+    distance, time difference and rule version used.
+servers:
+  - url: http://127.0.0.1:8080
+paths:
+  /health:
+    get:
+      summary: Liveness probe
+      responses:
+        "200":
+          description: Service is up.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  status: { type: string, example: ok }
+                  rule_version: { type: string, example: corr-v1 }
+  /reports:
+    post:
+      summary: Ingest a report
+      description: >
+        Validates coordinates (rejecting longitude/latitude inversion) and the
+        RFC 3339 timestamp. Idempotent when `command_id` is supplied: a repeated
+        command returns the originally stored report with status 200.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/IngestReport"
+      responses:
+        "201":
+          description: Report created.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ReportView" }
+        "200":
+          description: Idempotent replay of a previously accepted command.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ReportView" }
+        "422":
+          description: Validation error.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+  /reports/{id}:
+    get:
+      summary: Fetch a report
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+      responses:
+        "200":
+          description: The report.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ReportView" }
+        "404":
+          description: Report not found.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+  /reports/{id}/candidates:
+    get:
+      summary: Candidate correlations for a report
+      description: >
+        Returns every other report annotated with the exact distance (m), time
+        difference (s), rule version, and whether the automatic rule is satisfied.
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+      responses:
+        "200":
+          description: Candidate list (closest first).
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/CandidatesResponse" }
+        "404":
+          description: Report not found.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+  /reports/{id}/explanation:
+    get:
+      summary: Explain why a report joined its incident
+      description: >
+        Returns the deterministic correlation path from the report to its incident
+        anchor, with the stored metrics for each hop. Stable regardless of task
+        scheduling order.
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+      responses:
+        "200":
+          description: Explanation path.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ExplanationResponse" }
+        "404":
+          description: Report or active incident membership not found.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+  /incidents/{id}:
+    get:
+      summary: Incident detail
+      description: The incident id is its anchor report id.
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+      responses:
+        "200":
+          description: Incident with its active member reports.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/IncidentView" }
+        "404":
+          description: Incident not found.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+  /correlate:
+    post:
+      summary: Run an automatic correlation pass
+      description: >
+        Recomputes all correlatable edges among non-locked reports and rebuilds
+        active memberships. Order-independent and idempotent (optionally via
+        `command_id`). Never re-merges manually split reports.
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                command_id: { type: string, nullable: true }
+      responses:
+        "200":
+          description: Pass applied.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/CorrelateResponse" }
+  /split:
+    post:
+      summary: Manually split a report and lock it against re-merge
+      description: >
+        Moves the report into its own incident and permanently marks it
+        merge-locked so no future automatic pass can re-absorb it. Idempotent when
+        `command_id` is supplied.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/SplitRequest" }
+      responses:
+        "200":
+          description: Report split and locked.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/SplitResponse" }
+        "404":
+          description: Report not found.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+components:
+  schemas:
+    IngestReport:
+      type: object
+      required: [source, category, longitude, latitude, observed_at]
+      properties:
+        id: { type: string, nullable: true, description: "Optional stable id; a UUID is generated if omitted." }
+        source: { type: string, example: fire_department }
+        category: { type: string, example: tree_fall }
+        longitude: { type: number, format: double, description: "WGS84 longitude (first).", example: 129.6186 }
+        latitude: { type: number, format: double, description: "WGS84 latitude (second).", example: 44.5514 }
+        observed_at: { type: string, format: date-time, example: "2026-07-31T23:50:00+08:00" }
+        command_id: { type: string, nullable: true, description: "Idempotency key." }
+    ReportView:
+      type: object
+      properties:
+        id: { type: string }
+        source: { type: string }
+        category: { type: string }
+        longitude: { type: number, format: double }
+        latitude: { type: number, format: double }
+        observed_at: { type: string, format: date-time }
+        merge_locked: { type: boolean }
+    Candidate:
+      type: object
+      properties:
+        report_id: { type: string }
+        source: { type: string }
+        category: { type: string }
+        distance_m: { type: number, format: double }
+        time_diff_s: { type: integer, format: int64 }
+        rule_version: { type: string }
+        correlatable: { type: boolean }
+        merge_locked: { type: boolean }
+    CandidatesResponse:
+      type: object
+      properties:
+        report_id: { type: string }
+        rule_version: { type: string }
+        candidates:
+          type: array
+          items: { $ref: "#/components/schemas/Candidate" }
+    CorrelateResponse:
+      type: object
+      properties:
+        rule_version: { type: string }
+        incident_count: { type: integer }
+        applied_edges: { type: integer }
+    IncidentView:
+      type: object
+      properties:
+        incident_id: { type: string }
+        anchor_report_id: { type: string }
+        rule_version: { type: string }
+        members:
+          type: array
+          items: { $ref: "#/components/schemas/ReportView" }
+    SplitRequest:
+      type: object
+      required: [report_id]
+      properties:
+        report_id: { type: string }
+        command_id: { type: string, nullable: true }
+    SplitResponse:
+      type: object
+      properties:
+        report_id: { type: string }
+        incident_id: { type: string }
+        merge_locked: { type: boolean }
+        rule_version: { type: string }
+    ExplanationHop:
+      type: object
+      properties:
+        from_report_id: { type: string }
+        to_report_id: { type: string }
+        distance_m: { type: number, format: double }
+        time_diff_s: { type: integer, format: int64 }
+        rule_version: { type: string }
+    ExplanationResponse:
+      type: object
+      properties:
+        report_id: { type: string }
+        incident_id: { type: string }
+        anchor_report_id: { type: string }
+        hops:
+          type: array
+          items: { $ref: "#/components/schemas/ExplanationHop" }
+    Error:
+      type: object
+      properties:
+        code:
+          type: string
+          description: Stable machine-readable error code.
+          enum:
+            - VALIDATION_INVALID_LONGITUDE
+            - VALIDATION_INVALID_LATITUDE
+            - VALIDATION_INVALID_TIMESTAMP
+            - VALIDATION_MISSING_FIELD
+            - NOT_FOUND_REPORT
+            - NOT_FOUND_INCIDENT
+            - NOT_FOUND_EXPLANATION_PATH
+            - INTERNAL_DATABASE
+            - INTERNAL_MIGRATION
+            - INTERNAL_IO
+            - INTERNAL
+        message: { type: string }
