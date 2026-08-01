@@ -33,6 +33,12 @@ pub enum AppError {
     #[error("no correlation path from report {0} to its incident anchor")]
     NoExplanationPath(String),
 
+    #[error("incident {0} is not active and cannot be split")]
+    IncidentNotActive(String),
+
+    #[error("split groups must exactly partition the incident's active members: {0}")]
+    InvalidPartition(String),
+
     #[error("database error")]
     Database(#[from] sqlx::Error),
 
@@ -57,6 +63,8 @@ impl AppError {
             AppError::ReportNotFound(_) => "NOT_FOUND_REPORT",
             AppError::IncidentNotFound(_) => "NOT_FOUND_INCIDENT",
             AppError::NoExplanationPath(_) => "NOT_FOUND_EXPLANATION_PATH",
+            AppError::IncidentNotActive(_) => "CONFLICT_INCIDENT_NOT_ACTIVE",
+            AppError::InvalidPartition(_) => "VALIDATION_INVALID_PARTITION",
             AppError::Database(_) => "INTERNAL_DATABASE",
             AppError::Migration(_) => "INTERNAL_MIGRATION",
             AppError::Io(_) => "INTERNAL_IO",
@@ -70,10 +78,12 @@ impl AppError {
             AppError::InvalidLongitude(_)
             | AppError::InvalidLatitude(_)
             | AppError::InvalidTimestamp(_)
+            | AppError::InvalidPartition(_)
             | AppError::MissingField(_) => StatusCode::UNPROCESSABLE_ENTITY,
             AppError::ReportNotFound(_)
             | AppError::IncidentNotFound(_)
             | AppError::NoExplanationPath(_) => StatusCode::NOT_FOUND,
+            AppError::IncidentNotActive(_) => StatusCode::CONFLICT,
             AppError::Database(_)
             | AppError::Migration(_)
             | AppError::Io(_)

@@ -151,11 +151,14 @@ paths:
               schema: { $ref: "#/components/schemas/CorrelateResponse" }
   /split:
     post:
-      summary: Manually split a report and lock it against re-merge
+      summary: Partition-split an active incident into new active incidents
       description: >
-        Moves the report into its own incident and permanently marks it
-        merge-locked so no future automatic pass can re-absorb it. Idempotent when
-        `command_id` is supplied.
+        Splits an active incident into two or more brand-new active incidents whose
+        report groups exactly partition the original's active members — no report may
+        be left unassigned. The original incident transitions to `superseded`. New
+        incident ids are deterministic (`<command_id>::<k>`, groups ordered by earliest
+        member). Idempotent: replaying the same `command_id` returns the first response
+        verbatim, including the same new incident ids.
       requestBody:
         required: true
         content:
@@ -163,12 +166,22 @@ paths:
             schema: { $ref: "#/components/schemas/SplitRequest" }
       responses:
         "200":
-          description: Report split and locked.
+          description: Incident partitioned.
           content:
             application/json:
               schema: { $ref: "#/components/schemas/SplitResponse" }
         "404":
-          description: Report not found.
+          description: Incident not found.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+        "409":
+          description: Incident is not active (already superseded).
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+        "422":
+          description: Groups do not exactly partition the incident's members.
           content:
             application/json:
               schema: { $ref: "#/components/schemas/Error" }
@@ -194,7 +207,7 @@ components:
         longitude: { type: number, format: double }
         latitude: { type: number, format: double }
         observed_at: { type: string, format: date-time }
-        merge_locked: { type: boolean }
+        active_incident_id: { type: string, nullable: true, description: "Id of the report's currently-active incident." }
     Candidate:
       type: object
       properties:
@@ -205,7 +218,7 @@ components:
         time_diff_s: { type: integer, format: int64 }
         rule_version: { type: string }
         correlatable: { type: boolean }
-        merge_locked: { type: boolean }
+        separated: { type: boolean, description: "A manual split recorded a must-not-auto-merge cut for this pair." }
     CandidatesResponse:
       type: object
       properties:
@@ -218,12 +231,14 @@ components:
       type: object
       properties:
         rule_version: { type: string }
-        incident_count: { type: integer }
+        active_incident_count: { type: integer }
         applied_edges: { type: integer }
     IncidentView:
       type: object
       properties:
         incident_id: { type: string }
+        kind: { type: string, enum: [auto, manual] }
+        status: { type: string, enum: [active, superseded] }
         anchor_report_id: { type: string }
         rule_version: { type: string }
         members:
@@ -231,16 +246,26 @@ components:
           items: { $ref: "#/components/schemas/ReportView" }
     SplitRequest:
       type: object
-      required: [report_id]
+      required: [incident_id, groups, command_id]
       properties:
-        report_id: { type: string }
-        command_id: { type: string, nullable: true }
+        incident_id: { type: string, description: "The active incident to partition." }
+        groups:
+          type: array
+          description: "Disjoint report-id groups that together cover every active member."
+          items:
+            type: array
+            items: { type: string }
+          example: [["RPT-MDJ-0001"], ["RPT-MDJ-0002", "RPT-MDJ-0003"]]
+        command_id: { type: string, description: "Idempotency key; also seeds the new incident ids." }
     SplitResponse:
       type: object
       properties:
-        report_id: { type: string }
-        incident_id: { type: string }
-        merge_locked: { type: boolean }
+        parent_incident_id: { type: string }
+        parent_status: { type: string, example: superseded }
+        new_incident_ids:
+          type: array
+          items: { type: string }
+          example: ["split-01::1", "split-01::2"]
         rule_version: { type: string }
     ExplanationHop:
       type: object
@@ -255,6 +280,7 @@ components:
       properties:
         report_id: { type: string }
         incident_id: { type: string }
+        incident_kind: { type: string, enum: [auto, manual] }
         anchor_report_id: { type: string }
         hops:
           type: array
@@ -270,9 +296,11 @@ components:
             - VALIDATION_INVALID_LATITUDE
             - VALIDATION_INVALID_TIMESTAMP
             - VALIDATION_MISSING_FIELD
+            - VALIDATION_INVALID_PARTITION
             - NOT_FOUND_REPORT
             - NOT_FOUND_INCIDENT
             - NOT_FOUND_EXPLANATION_PATH
+            - CONFLICT_INCIDENT_NOT_ACTIVE
             - INTERNAL_DATABASE
             - INTERNAL_MIGRATION
             - INTERNAL_IO

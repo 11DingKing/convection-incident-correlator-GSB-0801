@@ -89,26 +89,22 @@ async fn run_correlate(
     body: Option<Json<CorrelateRequest>>,
 ) -> AppResult<Json<CorrelateResponse>> {
     let command_id = body.and_then(|b| b.0.command_id);
-    let (incident_count, applied_edges) = store.correlate(command_id.as_deref()).await?;
+    let (active_incident_count, applied_edges) = store.correlate(command_id.as_deref()).await?;
     Ok(Json(CorrelateResponse {
         rule_version: RULE_VERSION,
-        incident_count,
+        active_incident_count,
         applied_edges,
     }))
 }
 
-/// POST /split — manual split + permanent merge-lock. Idempotent via command_id.
+/// POST /split — true partition split of an active incident into new active incidents.
+/// The original incident is superseded. Idempotent via command_id.
 async fn run_split(
     State(store): State<Store>,
     Json(req): Json<SplitRequest>,
 ) -> AppResult<Json<SplitResponse>> {
-    let (report_id, locked) = store
-        .split(&req.report_id, req.command_id.as_deref())
+    let resp = store
+        .split(&req.incident_id, &req.groups, &req.command_id)
         .await?;
-    Ok(Json(SplitResponse {
-        incident_id: report_id.clone(),
-        report_id,
-        merge_locked: locked,
-        rule_version: RULE_VERSION,
-    }))
+    Ok(Json(resp))
 }

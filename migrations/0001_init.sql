@@ -1,4 +1,4 @@
--- Convection Incident Correlator — initial schema
+-- Convection Incident Correlator — schema
 -- Coordinates: WGS84, longitude first then latitude. Distances in meters. Times in RFC 3339.
 
 PRAGMA foreign_keys = ON;
@@ -14,24 +14,37 @@ CREATE TABLE reports (
     -- Original RFC 3339 string exactly as accepted, plus the normalized epoch ms for exact math.
     observed_at   TEXT    NOT NULL,
     observed_ms   INTEGER NOT NULL,
-    -- When a report is manually split out it becomes permanently ineligible for automatic re-merge.
-    merge_locked  INTEGER NOT NULL DEFAULT 0,
     created_at    TEXT    NOT NULL
 );
 
 CREATE INDEX idx_reports_observed_ms ON reports (observed_ms);
 
--- Active membership: exactly one active incident per report.
--- An "incident" is identified by its deterministic anchor report id (the earliest report,
--- ties broken by report id). Recomputation is a pure function of reports + locks, so the
--- assignment never drifts with task-scheduling order.
-CREATE TABLE incident_reports (
-    report_id        TEXT    NOT NULL REFERENCES reports (id) ON DELETE CASCADE,
+-- First-class incidents with a surrogate id and an explicit lifecycle.
+--   kind   : 'auto'   (formed by automatic correlation) | 'manual' (result of a manual split)
+--   status : 'active' | 'superseded'
+-- Determinism: an auto incident's id is 'auto::' + its anchor report id (the earliest
+-- report in the component). A manual split incident's id is '<command_id>::<k>'. Both are
+-- pure functions of inputs, so ids never drift with task-scheduling order.
+CREATE TABLE incidents (
+    id               TEXT    PRIMARY KEY NOT NULL,
+    kind             TEXT    NOT NULL CHECK (kind IN ('auto', 'manual')),
+    status           TEXT    NOT NULL CHECK (status IN ('active', 'superseded')),
     anchor_report_id TEXT    NOT NULL REFERENCES reports (id) ON DELETE CASCADE,
-    active           INTEGER NOT NULL DEFAULT 1,
     rule_version     TEXT    NOT NULL,
-    joined_at        TEXT    NOT NULL,
-    left_at          TEXT
+    created_at       TEXT    NOT NULL,
+    superseded_at    TEXT
+);
+
+CREATE INDEX idx_incidents_status ON incidents (status, kind);
+
+-- Membership of reports in incidents. Exactly one active membership per report.
+CREATE TABLE incident_reports (
+    incident_id  TEXT    NOT NULL REFERENCES incidents (id) ON DELETE CASCADE,
+    report_id    TEXT    NOT NULL REFERENCES reports (id) ON DELETE CASCADE,
+    active       INTEGER NOT NULL DEFAULT 1,
+    rule_version TEXT    NOT NULL,
+    joined_at    TEXT    NOT NULL,
+    left_at      TEXT
 );
 
 -- The core invariant: a report may keep at most ONE active membership at any time.
@@ -39,11 +52,12 @@ CREATE UNIQUE INDEX uidx_one_active_membership
     ON incident_reports (report_id)
     WHERE active = 1;
 
-CREATE INDEX idx_incident_reports_anchor
-    ON incident_reports (anchor_report_id, active);
+CREATE INDEX idx_incident_reports_incident ON incident_reports (incident_id, active);
+CREATE INDEX idx_incident_reports_report ON incident_reports (report_id, active);
 
--- Every automatic correlation edge that was actually applied, with the metrics that justified it.
--- Stored canonically (report_lo < report_hi) so an edge can never be recorded twice in two directions.
+-- Every automatic correlation edge that was actually applied, with the metrics that
+-- justified it. Stored canonically (report_lo < report_hi) so an edge can never be
+-- recorded twice in two directions.
 CREATE TABLE correlations (
     report_lo    TEXT    NOT NULL REFERENCES reports (id) ON DELETE CASCADE,
     report_hi    TEXT    NOT NULL REFERENCES reports (id) ON DELETE CASCADE,
@@ -52,6 +66,25 @@ CREATE TABLE correlations (
     rule_version TEXT    NOT NULL,
     created_at   TEXT    NOT NULL,
     PRIMARY KEY (report_lo, report_hi)
+);
+
+-- Manual "must not be auto-merged" cuts recorded by a split. Canonical (report_lo < report_hi).
+-- Automatic correlation skips any edge listed here, so a manual decision is never undone.
+CREATE TABLE separations (
+    report_lo    TEXT    NOT NULL REFERENCES reports (id) ON DELETE CASCADE,
+    report_hi    TEXT    NOT NULL REFERENCES reports (id) ON DELETE CASCADE,
+    command_id   TEXT    NOT NULL,
+    created_at   TEXT    NOT NULL,
+    PRIMARY KEY (report_lo, report_hi)
+);
+
+-- Lineage: which incident superseded which, and by what command.
+CREATE TABLE incident_lineage (
+    parent_incident_id TEXT NOT NULL REFERENCES incidents (id) ON DELETE CASCADE,
+    child_incident_id  TEXT NOT NULL REFERENCES incidents (id) ON DELETE CASCADE,
+    command_id         TEXT NOT NULL,
+    created_at         TEXT NOT NULL,
+    PRIMARY KEY (parent_incident_id, child_incident_id)
 );
 
 -- Idempotency ledger: a repeated command_id returns the stored response verbatim.

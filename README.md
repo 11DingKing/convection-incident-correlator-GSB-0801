@@ -25,42 +25,66 @@ a value exactly at the threshold correlates):
 | Time window | `|Δt| ≤ 1800 s` (30 min) |
 | Ground distance | `distance ≤ 25 000 m` |
 
-Reports form **incidents** as connected components of correlatable edges. An
-incident's identity is its **anchor** — the earliest report (ties broken by
-ascending report id) in its component. Because the anchor is a pure function of
-`reports + correlations + merge-lock flags`, membership never drifts with the order
-in which correlation/split tasks run.
+Reports form **incidents** as connected components of correlatable edges. Incidents
+are **first-class** with a surrogate id, a `kind` (`auto`/`manual`) and a `status`
+(`active`/`superseded`). An auto incident's id is `auto::{anchor}`, where the anchor is
+the earliest report (min `observed_ms`, ties by id) in its component. Because ids are
+pure functions of `reports + correlations + separations`, they never drift with the
+order in which correlation/split tasks run.
+
+## Manual partition split
+
+`POST /split` performs a **true partition**: it splits an *active* incident into two or
+more brand-new *active* incidents whose report groups **exactly partition** the
+original's active members — no report may be left unassigned (a partition that drops or
+duplicates a report is rejected with `VALIDATION_INVALID_PARTITION`). The original
+incident transitions to `superseded`.
+
+- New incident ids are deterministic: `{command_id}::{k}`, groups ordered by earliest
+  member (time, then id). Splitting incident `auto::RPT-MDJ-0001` with command `split-01`
+  into `[[RPT-MDJ-0001], [RPT-MDJ-0002, RPT-MDJ-0003]]` yields `split-01::1` and
+  `split-01::2`.
+- Cross-group pairs are recorded in `separations`; reports inside a manual incident are
+  *pinned*. Automatic passes skip both, so a split is never undone by a later
+  `/correlate`.
+- **Idempotent**: replaying `split-01` returns the first response verbatim — the same
+  two new incident ids — even though the parent is now `superseded`.
 
 ## Invariants and guarantees
 
 - **One active membership per report** — enforced by a partial unique index
-  (`incident_reports … WHERE active = 1`).
-- **Manual split wins permanently** — a split report is `merge_locked`; automatic
-  passes exclude it as both subject and anchor, so it is never re-merged.
-- **Determinism** — union-by-min-id components + deterministic BFS explanation paths.
-  Error codes and explanation paths do not change with task-scheduling order.
-- **Idempotency** — every command accepts an optional `command_id`; a repeat returns
-  the stored outcome instead of double-applying.
+  (`incident_reports … WHERE active = 1`). No report is ever left without an active
+  incident after a split.
+- **Manual split wins permanently** — pinning + `separations` prevent automatic re-merge.
+- **Determinism** — union-by-earliest-report components + deterministic BFS explanation
+  paths + deterministic incident ids. Error codes and explanation paths do not change
+  with task-scheduling order.
+- **Idempotency** — every command carries a `command_id`; a repeat returns the stored
+  outcome instead of double-applying (all writes are serialized by one async mutex).
 - **No panics in the domain layer** — `clippy::unwrap_used` / `clippy::expect_used`
   are denied crate-wide. All recoverable errors become API responses with
   [stable error codes](#error-codes).
 - **Auditability** — each applied correlation stores the actual `distance_m`,
-  `time_diff_s`, and `rule_version`.
+  `time_diff_s`, and `rule_version`; `incident_lineage` records which incident superseded
+  which and by what command.
 
 ## Seed data
 
-On startup the service seeds four reports (idempotently), each with an independent
+On startup the service seeds five reports (idempotently), each with an independent
 source, WGS84 lon/lat and a stable id:
 
 | id | source | category | when (CST) | lon, lat |
 |----|--------|----------|------------|----------|
-| `rpt-mdj-treefall` | fire_department | tree_fall | 2026-07-31 23:50 | 129.6186, 44.5514 |
-| `rpt-yanbian-roof` | public_hotline | roof_damage | 2026-08-01 00:05 | 129.5091, 42.9047 |
-| `rpt-mdj-linefault` | power_grid | line_fault | 2026-08-01 00:20 | 129.6321, 44.5702 |
-| `rpt-mdj-hail` | public_hotline | hail | 2026-08-01 00:21 | 129.6008, 44.5390 |
+| `RPT-MDJ-0001` | fire_department | tree_fall | 2026-07-31 23:50 | 129.6186, 44.5514 |
+| `RPT-MDJ-0002` | power_grid | line_fault | 2026-08-01 00:20 | 129.6321, 44.5702 |
+| `RPT-MDJ-0003` | public_hotline | hail | 2026-08-01 00:21 | 129.6008, 44.5390 |
+| `RPT-YB-0001` | public_hotline | roof_damage | 2026-08-01 00:05 | 129.5091, 42.9047 |
+| `RPT-YB-0002` | fire_department | flooding | 2026-08-01 00:35 | 129.5091, 42.949666 |
 
-The three Mudanjiang reports span midnight yet correlate into one incident; the
-Yanbian report (~180 km south) stays a separate incident.
+The three Mudanjiang reports span midnight yet correlate into one incident
+(`auto::RPT-MDJ-0001`). `RPT-YB-0002` is placed exactly **1800 s** after and exactly
+**5000 m** due north of `RPT-YB-0001` — right on the inclusive thresholds — so the
+Yanbian pair correlates into `auto::RPT-YB-0001`.
 
 ## API
 
@@ -71,17 +95,18 @@ Yanbian report (~180 km south) stays a separate incident.
 | GET  | `/reports/{id}` | Fetch a report. |
 | GET  | `/reports/{id}/candidates` | Candidate correlations with metrics. |
 | GET  | `/reports/{id}/explanation` | Why the report joined its incident. |
-| GET  | `/incidents/{id}` | Incident detail (id = anchor report id). |
+| GET  | `/incidents/{id}` | Incident detail (surrogate incident id). |
 | POST | `/correlate` | Run an automatic correlation pass. |
-| POST | `/split` | Manually split + lock a report. |
+| POST | `/split` | Partition an active incident into new active incidents. |
 
 Full contract: [`openapi.yaml`](./openapi.yaml).
 
 ### Error codes
 
 `VALIDATION_INVALID_LONGITUDE`, `VALIDATION_INVALID_LATITUDE`,
-`VALIDATION_INVALID_TIMESTAMP`, `VALIDATION_MISSING_FIELD`, `NOT_FOUND_REPORT`,
-`NOT_FOUND_INCIDENT`, `NOT_FOUND_EXPLANATION_PATH`, `INTERNAL_DATABASE`,
+`VALIDATION_INVALID_TIMESTAMP`, `VALIDATION_MISSING_FIELD`,
+`VALIDATION_INVALID_PARTITION`, `NOT_FOUND_REPORT`, `NOT_FOUND_INCIDENT`,
+`NOT_FOUND_EXPLANATION_PATH`, `CONFLICT_INCIDENT_NOT_ACTIVE`, `INTERNAL_DATABASE`,
 `INTERNAL_MIGRATION`, `INTERNAL_IO`, `INTERNAL`.
 
 A longitude/latitude swap is caught by `VALIDATION_INVALID_LATITUDE` because the
@@ -110,20 +135,28 @@ Migrations under [`migrations/`](./migrations) run automatically on startup.
 ```sh
 cargo run --bin correlator &
 curl -s -X POST localhost:8080/correlate | jq
-curl -s localhost:8080/incidents/rpt-mdj-treefall | jq
-curl -s localhost:8080/reports/rpt-mdj-hail/explanation | jq
+curl -s localhost:8080/incidents/auto::RPT-MDJ-0001 | jq
+curl -s localhost:8080/reports/RPT-MDJ-0003/explanation | jq
+
+# Partition auto::RPT-MDJ-0001 into {0001} and {0002,0003} -> split-01::1 / split-01::2
+curl -s -X POST localhost:8080/split -H 'content-type: application/json' -d '{
+  "incident_id": "auto::RPT-MDJ-0001",
+  "groups": [["RPT-MDJ-0001"], ["RPT-MDJ-0002", "RPT-MDJ-0003"]],
+  "command_id": "split-01"
+}' | jq
 ```
 
 ## Layout
 
 ```
-migrations/0001_init.sql   schema + one-active-membership index + audit tables
+migrations/0001_init.sql   schema: incidents (kind/status), one-active-membership index,
+                           correlations, separations, incident_lineage, commands
 src/domain.rs              pure rule logic (validation, haversine, thresholds)
 src/error.rs               typed errors + stable codes + HTTP mapping
 src/models.rs              request/response DTOs
-src/store.rs               persistence + deterministic correlation engine
+src/store.rs               persistence + deterministic correlation & partition-split engine
 src/api.rs                 Axum router + handlers
-src/seed.rs                the four seed reports
+src/seed.rs                the five seed reports
 src/lib.rs / src/main.rs   wiring and entrypoint
 tests/scenarios.rs         end-to-end stress scenarios
 openapi.yaml               API contract
