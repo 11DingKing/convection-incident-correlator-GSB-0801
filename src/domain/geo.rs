@@ -1,7 +1,9 @@
+/// WGS84 平均地球半径（米）。
+pub const EARTH_RADIUS_M: f64 = 6_371_000.0;
+
 /// WGS84 球面距离（haversine），单位：米。
 /// 输入顺序统一为（经度 lon, 纬度 lat）。
 pub fn haversine_m(lon1: f64, lat1: f64, lon2: f64, lat2: f64) -> f64 {
-    const EARTH_RADIUS_M: f64 = 6_371_000.0;
     let dlat = (lat2 - lat1).to_radians();
     let dlon = (lon2 - lon1).to_radians();
     let la1 = lat1.to_radians();

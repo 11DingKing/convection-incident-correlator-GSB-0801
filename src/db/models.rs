@@ -17,6 +17,7 @@ pub struct EventRow {
     pub id: String,
     pub title: String,
     pub status: String,
+    pub origin_event_id: Option<String>,
     pub created_at: String,
 }
 
@@ -37,6 +38,7 @@ pub struct AuditRow {
     pub seq: i64,
     pub report_id: String,
     pub event_id: Option<String>,
+    pub from_event_id: Option<String>,
     pub action: String,
     pub decided_by: String,
     pub rule_version: String,

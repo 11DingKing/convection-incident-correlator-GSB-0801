@@ -40,6 +40,10 @@ pub enum AppError {
     ReportAlreadyAssigned { report_id: String, event_id: String },
     #[error("report {0} has no active assignment")]
     ReportNotInEvent(String),
+    #[error("event {0} is not active (open) and cannot accept this operation")]
+    EventNotActive(String),
+    #[error("invalid split partition: {0}")]
+    InvalidSplitPartition(String),
     #[error("idempotency key {0} was already used with a different payload")]
     IdempotencyConflict(String),
     #[error("internal error: {0}")]
@@ -59,6 +63,8 @@ impl AppError {
             Self::ReportIdTaken(_) => "REPORT_ID_TAKEN",
             Self::ReportAlreadyAssigned { .. } => "REPORT_ALREADY_ASSIGNED",
             Self::ReportNotInEvent(_) => "REPORT_NOT_IN_EVENT",
+            Self::EventNotActive(_) => "EVENT_NOT_ACTIVE",
+            Self::InvalidSplitPartition(_) => "INVALID_SPLIT_PARTITION",
             Self::IdempotencyConflict(_) => "IDEMPOTENCY_CONFLICT",
             Self::Internal(_) => "INTERNAL_ERROR",
         }
@@ -69,11 +75,13 @@ impl AppError {
             Self::InvalidRequest(_)
             | Self::InvalidCoordinates(_)
             | Self::InvalidTime(_)
+            | Self::InvalidSplitPartition(_)
             | Self::MissingIdempotencyKey => StatusCode::BAD_REQUEST,
             Self::ReportNotFound(_) | Self::EventNotFound(_) => StatusCode::NOT_FOUND,
             Self::ReportIdTaken(_)
             | Self::ReportAlreadyAssigned { .. }
             | Self::ReportNotInEvent(_)
+            | Self::EventNotActive(_)
             | Self::IdempotencyConflict(_) => StatusCode::CONFLICT,
             Self::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
         }

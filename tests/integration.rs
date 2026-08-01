@@ -205,6 +205,37 @@ async fn threshold_boundary_inside_outside_and_exact() {
     assert!((d - THRESHOLD_M).abs() < 1e-3, "recorded distance {d}");
 }
 
+// ---------- 场景 2b：RPT-YB-0002 闭区间回归（恰好 1800 秒 + 恰好 5000 米） ----------
+
+#[tokio::test]
+async fn yb_seed_pair_confirms_closed_interval_rule() {
+    let t = setup().await;
+    let (status, _) = run_auto(&t.app, "auto-yb").await;
+    assert_eq!(status, StatusCode::OK);
+
+    // 时间差恰好 1800 秒、球面距离恰好 5000 米 → 闭区间，必须归入同一事件。
+    let e1 = active_event_of(&t.app, "RPT-YB-0001").await.unwrap();
+    let e2 = active_event_of(&t.app, "RPT-YB-0002").await.unwrap();
+    assert_eq!(e1, e2);
+
+    // 解释路径：实际采用的距离 ≈ 5000 米、时间差 == 1800 秒、规则版本 v1.0.0。
+    let (_, expl) = call(
+        &t.app,
+        "GET",
+        "/api/v1/reports/RPT-YB-0002/correlation",
+        None,
+        None,
+    )
+    .await;
+    let d = expl["current_assignment"]["distance_m"].as_f64().unwrap();
+    assert!((d - THRESHOLD_M).abs() < 1e-3, "recorded distance {d}");
+    assert_eq!(expl["current_assignment"]["time_diff_s"], 1800);
+    assert_eq!(
+        expl["current_assignment"]["rule_version"],
+        "convective-correlation/v1.0.0"
+    );
+}
+
 // ---------- 场景 3：经纬度反转与非法输入 ----------
 
 #[tokio::test]
@@ -522,12 +553,13 @@ async fn concurrent_auto_tasks_leave_single_assignment() {
         let (status, _) = h.await.unwrap();
         assert_eq!(status, StatusCode::OK);
     }
-    // 四条种子报告全部恰好一个活动归属。
+    // 五条种子报告全部恰好一个活动归属。
     for id in [
         "RPT-MDJ-0001",
         "RPT-MDJ-0002",
         "RPT-MDJ-0003",
         "RPT-YB-0001",
+        "RPT-YB-0002",
     ] {
         assert!(active_event_of(&t.app, id).await.is_some());
     }
@@ -550,8 +582,218 @@ async fn openapi_document_is_served() {
         "/api/v1/reports/{reportId}/split",
         "/api/v1/events/{eventId}",
         "/api/v1/events/{eventId}/reports",
+        "/api/v1/events/{eventId}/split",
         "/api/v1/correlations/auto",
     ] {
         assert!(body["paths"][path].is_object(), "missing path {path}");
     }
+}
+
+// ---------- 场景 9：事件级拆分 split-01 —— 可审计、可回放、并发安全 ----------
+
+fn split01_payload() -> Value {
+    json!({
+        "reason": "值班员确认：23:50 树木倒伏与 00:20 线路故障/00:21 冰雹属两场过程",
+        "parts": [
+            { "report_ids": ["RPT-MDJ-0001"] },
+            { "report_ids": ["RPT-MDJ-0002", "RPT-MDJ-0003"] }
+        ]
+    })
+}
+
+async fn event_status(app: &Router, event_id: &str) -> (String, Value) {
+    let (status, body) = call(
+        app,
+        "GET",
+        &format!("/api/v1/events/{event_id}"),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    (body["event"]["status"].as_str().unwrap().to_string(), body)
+}
+
+#[tokio::test]
+async fn event_split_split01_audited_replayed_and_concurrent_safe() {
+    let t = setup().await;
+    run_auto(&t.app, "auto-1").await;
+    let original = active_event_of(&t.app, "RPT-MDJ-0001").await.unwrap();
+
+    // 拆分、自动关联、同一 Idempotency-Key 重放并发执行。
+    let uri = format!("/api/v1/events/{original}/split");
+    let app1 = t.app.clone();
+    let app2 = t.app.clone();
+    let app3 = t.app.clone();
+    let uri1 = uri.clone();
+    let uri3 = uri.clone();
+    let (split_a, auto_race, split_b) = tokio::join!(
+        async move {
+            call(
+                &app1,
+                "POST",
+                &uri1,
+                Some(split01_payload()),
+                Some("split-01"),
+            )
+            .await
+        },
+        async move { run_auto(&app2, "auto-race-split").await },
+        async move {
+            call(
+                &app3,
+                "POST",
+                &uri3,
+                Some(split01_payload()),
+                Some("split-01"),
+            )
+            .await
+        },
+    );
+    assert_eq!(auto_race.0, StatusCode::OK);
+
+    // 重复 split-01 必须回放第一次的结果：状态码一致，两个新事件 ID 完全一致。
+    assert_eq!(split_a.0, StatusCode::CREATED, "body: {}", split_a.1);
+    assert_eq!(split_b.0, StatusCode::CREATED, "body: {}", split_b.1);
+    assert_eq!(
+        serde_json::to_string(&split_a.1).unwrap(),
+        serde_json::to_string(&split_b.1).unwrap()
+    );
+    let resp = &split_a.1;
+    assert_eq!(resp["original_event_id"], original);
+    assert_eq!(resp["original_status"], "superseded");
+    assert_eq!(resp["rule_version"], "convective-correlation/v1.0.0");
+    let new_events = resp["new_events"].as_array().unwrap();
+    assert_eq!(new_events.len(), 2);
+    let part_a = new_events[0]["event_id"].as_str().unwrap();
+    let part_b = new_events[1]["event_id"].as_str().unwrap();
+    assert_eq!(new_events[0]["report_ids"], json!(["RPT-MDJ-0001"]));
+    assert_eq!(
+        new_events[1]["report_ids"],
+        json!(["RPT-MDJ-0002", "RPT-MDJ-0003"])
+    );
+
+    // 原事件 superseded，不可继续自动关联；两个新事件为 open 且 origin 可追溯。
+    let (status, _) = event_status(&t.app, &original).await;
+    assert_eq!(status, "superseded");
+    for (eid, expect_members) in [(part_a, 1_usize), (part_b, 2)] {
+        let (status, detail) = event_status(&t.app, eid).await;
+        assert_eq!(status, "open");
+        assert_eq!(detail["event"]["origin_event_id"], original);
+        assert_eq!(detail["members"].as_array().unwrap().len(), expect_members);
+    }
+
+    // 每条报告恰好一个活动归属，且归属符合拆分分区。
+    assert_eq!(
+        active_event_of(&t.app, "RPT-MDJ-0001").await.unwrap(),
+        part_a
+    );
+    assert_eq!(
+        active_event_of(&t.app, "RPT-MDJ-0002").await.unwrap(),
+        part_b
+    );
+    assert_eq!(
+        active_event_of(&t.app, "RPT-MDJ-0003").await.unwrap(),
+        part_b
+    );
+
+    // 后续自动任务不得跨越拆分边界：两个新事件成员保持不变，无新增归属。
+    let (_, auto_after) = run_auto(&t.app, "auto-after-split01").await;
+    assert_eq!(auto_after["assigned"].as_array().unwrap().len(), 0);
+    assert_eq!(auto_after["seeded_events"].as_array().unwrap().len(), 0);
+    let (_, detail_a) = event_status(&t.app, part_a).await;
+    assert_eq!(detail_a["members"].as_array().unwrap().len(), 1);
+
+    // superseded 事件不出现在候选中：在牡丹江附近接入新报告，候选只含两个新事件。
+    call(
+        &t.app,
+        "POST",
+        "/api/v1/reports",
+        Some(post_report(
+            "MDJ-NEW",
+            129.6040,
+            44.5810,
+            "2026-08-02T00:25:00+08:00",
+        )),
+        Some("k-mdj-new"),
+    )
+    .await;
+    let (_, cand) = call(
+        &t.app,
+        "GET",
+        "/api/v1/reports/MDJ-NEW/candidates",
+        None,
+        None,
+    )
+    .await;
+    let cand_ids: Vec<&str> = cand["candidates"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["event_id"].as_str().unwrap())
+        .collect();
+    assert!(!cand_ids.contains(&original.as_str()));
+    assert!(cand_ids.contains(&part_b));
+
+    // 解释 API：从新事件追溯原事件、成员迁移、拆分原因与规则版本。
+    let (_, expl) = call(
+        &t.app,
+        "GET",
+        "/api/v1/reports/RPT-MDJ-0002/correlation",
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(expl["current_assignment"]["event_id"], part_b);
+    let history = expl["history"].as_array().unwrap();
+    let moved = history
+        .iter()
+        .find(|h| h["action"] == "split_move" || h["action"] == "split_seed_event")
+        .expect("split audit entry missing");
+    assert_eq!(moved["from_event_id"], original);
+    assert_eq!(moved["event_id"], part_b);
+    assert_eq!(moved["rule_version"], "convective-correlation/v1.0.0");
+    assert!(moved["reason"].as_str().unwrap().contains("两场过程"));
+    // RPT-MDJ-0002 是部分内锚点（最早），无距离；RPT-MDJ-0003 记录相对迁移距离/时间差。
+    let expl3 = call(
+        &t.app,
+        "GET",
+        "/api/v1/reports/RPT-MDJ-0003/correlation",
+        None,
+        None,
+    )
+    .await;
+    let h3 = expl3.1["history"].as_array().unwrap();
+    let moved3 = h3.iter().find(|h| h["action"] == "split_move").unwrap();
+    assert_eq!(moved3["time_diff_s"], 60);
+    assert!(moved3["distance_m"].as_f64().unwrap() > 0.0);
+
+    // 用另一个幂等键对已 superseded 的原事件再拆分 → 稳定错误码。
+    let (status, body) = call(
+        &t.app,
+        "POST",
+        &uri,
+        Some(split01_payload()),
+        Some("split-02"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(body["error"]["code"], "EVENT_NOT_ACTIVE");
+
+    // 分区不合法（漏掉 RPT-MDJ-0003）→ 稳定错误码；且无副作用。
+    let (status, body) = call(
+        &t.app,
+        "POST",
+        &format!("/api/v1/events/{part_b}/split"),
+        Some(json!({
+            "reason": "bad partition",
+            "parts": [ { "report_ids": ["RPT-MDJ-0002"] }, { "report_ids": ["RPT-MDJ-0002"] } ]
+        })),
+        Some("split-03"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(body["error"]["code"], "INVALID_SPLIT_PARTITION");
+    let (status, _) = event_status(&t.app, part_b).await;
+    assert_eq!(status, "open");
 }

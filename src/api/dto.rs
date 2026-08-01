@@ -113,6 +113,8 @@ pub struct EventDto {
     pub id: String,
     pub title: String,
     pub status: String,
+    /// 拆分产生的新事件记录其来源事件，用于事件世系追溯。
+    pub origin_event_id: Option<String>,
     pub created_at: String,
 }
 
@@ -144,6 +146,8 @@ pub struct AuditDto {
     pub seq: i64,
     pub action: String,
     pub event_id: Option<String>,
+    /// 成员迁移的来源事件（拆分动作时有值）。
+    pub from_event_id: Option<String>,
     pub decided_by: String,
     pub rule_version: String,
     pub distance_m: Option<f64>,
@@ -161,4 +165,34 @@ pub struct ExplanationResp {
     pub current_assignment: Option<LinkDto>,
     pub excluded_from_auto: bool,
     pub history: Vec<AuditDto>,
+}
+
+// ---------- 事件级拆分 ----------
+
+#[derive(Debug, Clone, Deserialize, Serialize, utoipa::ToSchema)]
+pub struct EventSplitReq {
+    pub reason: Option<String>,
+    /// 拆分分区：必须为原事件全部活动成员的恰好划分（每部分非空、不重复、全覆盖）。
+    pub parts: Vec<SplitPartReq>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, utoipa::ToSchema)]
+pub struct SplitPartReq {
+    pub report_ids: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, utoipa::ToSchema)]
+pub struct NewEventDto {
+    pub event_id: String,
+    pub report_ids: Vec<String>,
+}
+
+#[derive(Debug, Serialize, utoipa::ToSchema)]
+pub struct EventSplitResp {
+    pub original_event_id: String,
+    /// 拆分后原事件状态，固定为 superseded。
+    pub original_status: String,
+    pub reason: Option<String>,
+    pub rule_version: String,
+    pub new_events: Vec<NewEventDto>,
 }

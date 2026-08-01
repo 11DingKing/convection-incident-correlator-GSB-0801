@@ -29,6 +29,7 @@ pub fn router(pool: SqlitePool) -> Router {
         .route("/events", get(handlers::list_events))
         .route("/events/{eventId}", get(handlers::get_event))
         .route("/events/{eventId}/reports", post(handlers::manual_assign))
+        .route("/events/{eventId}/split", post(handlers::split_event))
         .route("/correlations/auto", post(handlers::auto_correlate))
         .with_state(pool);
 

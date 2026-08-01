@@ -1,3 +1,5 @@
+use std::collections::HashSet;
+
 use axum::{
     extract::{Path, State},
     http::{HeaderMap, StatusCode},
@@ -68,6 +70,7 @@ fn event_dto(e: &EventRow) -> EventDto {
         id: e.id.clone(),
         title: e.title.clone(),
         status: e.status.clone(),
+        origin_event_id: e.origin_event_id.clone(),
         created_at: e.created_at.clone(),
     }
 }
@@ -85,6 +88,7 @@ fn link_dto(m: &MemberRow) -> LinkDto {
 }
 
 const REPORT_COLS: &str = "id, source, kind, lon, lat, occurred_at, idempotency_key, created_at";
+const EVENT_COLS: &str = "id, title, status, origin_event_id, created_at";
 
 async fn fetch_report(tx: &mut Transaction<'_, Sqlite>, id: &str) -> Result<ReportRow, AppError> {
     sqlx::query_as::<_, ReportRow>(&format!("SELECT {REPORT_COLS} FROM reports WHERE id = ?"))
@@ -96,7 +100,7 @@ async fn fetch_report(tx: &mut Transaction<'_, Sqlite>, id: &str) -> Result<Repo
 }
 
 async fn fetch_event(tx: &mut Transaction<'_, Sqlite>, id: &str) -> Result<EventRow, AppError> {
-    sqlx::query_as::<_, EventRow>("SELECT id, title, status, created_at FROM events WHERE id = ?")
+    sqlx::query_as::<_, EventRow>(&format!("SELECT {EVENT_COLS} FROM events WHERE id = ?"))
         .bind(id)
         .fetch_optional(&mut **tx)
         .await
@@ -198,6 +202,7 @@ async fn upsert_membership(
 struct AuditEntry<'a> {
     report_id: &'a str,
     event_id: Option<&'a str>,
+    from_event_id: Option<&'a str>,
     action: &'a str,
     decided_by: &'a str,
     rule_version: &'a str,
@@ -212,11 +217,12 @@ async fn insert_audit(
 ) -> Result<(), AppError> {
     sqlx::query(
         "INSERT INTO correlation_audit
-           (report_id, event_id, action, decided_by, rule_version, distance_m, time_diff_s, reason)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+           (report_id, event_id, from_event_id, action, decided_by, rule_version, distance_m, time_diff_s, reason)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
     )
     .bind(entry.report_id)
     .bind(entry.event_id)
+    .bind(entry.from_event_id)
     .bind(entry.action)
     .bind(entry.decided_by)
     .bind(entry.rule_version)
@@ -380,9 +386,9 @@ pub async fn get_candidates(
     let current = fetch_active_member(&mut tx, &report_id).await?;
     let current_event_id = current.map(|m| m.event_id);
 
-    let events = sqlx::query_as::<_, EventRow>(
-        "SELECT id, title, status, created_at FROM events WHERE status = 'open' ORDER BY created_at, id",
-    )
+    let events = sqlx::query_as::<_, EventRow>(&format!(
+        "SELECT {EVENT_COLS} FROM events WHERE status = 'open' ORDER BY created_at, id"
+    ))
     .fetch_all(&mut *tx)
     .await
     .map_err(internal_err)?;
@@ -496,9 +502,9 @@ async fn auto_correlate_in_tx(
     .map(|(id,)| id)
     .collect();
 
-    let event_rows = sqlx::query_as::<_, EventRow>(
-        "SELECT id, title, status, created_at FROM events WHERE status = 'open' ORDER BY created_at, id",
-    )
+    let event_rows = sqlx::query_as::<_, EventRow>(&format!(
+        "SELECT {EVENT_COLS} FROM events WHERE status = 'open' ORDER BY created_at, id"
+    ))
     .fetch_all(&mut **tx)
     .await
     .map_err(internal_err)?;
@@ -556,6 +562,7 @@ async fn auto_correlate_in_tx(
                     AuditEntry {
                         report_id: &report.id,
                         event_id: Some(&event_id),
+                        from_event_id: None,
                         action: "auto_assign",
                         decided_by: "auto",
                         rule_version: rule.version,
@@ -590,6 +597,7 @@ async fn auto_correlate_in_tx(
                     AuditEntry {
                         report_id: &report.id,
                         event_id: Some(&event_id),
+                        from_event_id: None,
                         action: "auto_seed_event",
                         decided_by: "auto",
                         rule_version: rule.version,
@@ -721,6 +729,7 @@ async fn manual_assign_in_tx(
         AuditEntry {
             report_id: &req.report_id,
             event_id: Some(event_id),
+            from_event_id: None,
             action: "manual_assign",
             decided_by: "manual",
             rule_version: rule.version,
@@ -828,6 +837,7 @@ async fn split_report_in_tx(
         AuditEntry {
             report_id,
             event_id: Some(&active.event_id),
+            from_event_id: None,
             action: "manual_split",
             decided_by: "manual",
             rule_version: rule.version,
@@ -896,9 +906,9 @@ pub async fn get_event(
     responses((status = 200, description = "事件列表", body = EventListResp))
 )]
 pub async fn list_events(State(pool): State<SqlitePool>) -> Result<Json<EventListResp>, AppError> {
-    let rows = sqlx::query_as::<_, EventRow>(
-        "SELECT id, title, status, created_at FROM events ORDER BY created_at, id",
-    )
+    let rows = sqlx::query_as::<_, EventRow>(&format!(
+        "SELECT {EVENT_COLS} FROM events ORDER BY created_at, id"
+    ))
     .fetch_all(&pool)
     .await
     .map_err(internal_err)?;
@@ -941,7 +951,7 @@ pub async fn get_explanation(
     let active = fetch_active_member(&mut tx, &report_id).await?;
     let excluded = is_excluded(&mut tx, &report_id).await?;
     let history = sqlx::query_as::<_, AuditRow>(
-        "SELECT seq, report_id, event_id, action, decided_by, rule_version, distance_m, time_diff_s, reason, decided_at
+        "SELECT seq, report_id, event_id, from_event_id, action, decided_by, rule_version, distance_m, time_diff_s, reason, decided_at
          FROM correlation_audit WHERE report_id = ? ORDER BY seq",
     )
     .bind(&report_id)
@@ -963,6 +973,7 @@ pub async fn get_explanation(
                 seq: a.seq,
                 action: a.action.clone(),
                 event_id: a.event_id.clone(),
+                from_event_id: a.from_event_id.clone(),
                 decided_by: a.decided_by.clone(),
                 rule_version: a.rule_version.clone(),
                 distance_m: a.distance_m,
@@ -972,4 +983,201 @@ pub async fn get_explanation(
             })
             .collect(),
     }))
+}
+
+// ---------- 事件级拆分 ----------
+
+#[utoipa::path(
+    post,
+    path = "/api/v1/events/{eventId}/split",
+    tag = "correlation",
+    request_body = EventSplitReq,
+    params(
+        ("eventId" = String, Path, description = "待拆分的事件 ID"),
+        ("Idempotency-Key" = String, Header, description = "幂等键；重复提交回放首次的两个新事件 ID")
+    ),
+    responses(
+        (status = 201, description = "拆分完成：原事件 superseded，各部分成为新活动事件", body = EventSplitResp),
+        (status = 200, description = "幂等重放", body = EventSplitResp),
+        (status = 400, description = "分区不合法", body = crate::error::ErrorBody),
+        (status = 404, description = "事件不存在", body = crate::error::ErrorBody),
+        (status = 409, description = "事件已非活动状态", body = crate::error::ErrorBody),
+    )
+)]
+pub async fn split_event(
+    State(pool): State<SqlitePool>,
+    Path(event_id): Path<String>,
+    headers: HeaderMap,
+    Json(req): Json<EventSplitReq>,
+) -> Result<(StatusCode, Json<Value>), AppError> {
+    let key = idem_key(&headers)?;
+    // 纯校验先行：分区结构必须非空（语义校验在事务内基于真实成员集进行）。
+    if req.parts.len() < 2 {
+        return Err(AppError::InvalidSplitPartition(
+            "at least two non-empty parts are required".into(),
+        ));
+    }
+    let payload = json_body(&req)?;
+    let endpoint = format!("POST /api/v1/events/{event_id}/split");
+    match idempotency_gate(&pool, &key, &endpoint, &payload).await? {
+        Idem::Replay(status, body) => Ok((status, Json(body))),
+        Idem::Proceed(mut tx) => {
+            let result = split_event_in_tx(&mut tx, &event_id, &req).await;
+            match result {
+                Ok((status, body)) => {
+                    idempotency_commit(tx, &key, status, &body).await?;
+                    Ok((status, Json(body)))
+                }
+                Err(e) => {
+                    let _ = tx.rollback().await;
+                    Err(e)
+                }
+            }
+        }
+    }
+}
+
+async fn split_event_in_tx(
+    tx: &mut Transaction<'_, Sqlite>,
+    event_id: &str,
+    req: &EventSplitReq,
+) -> Result<(StatusCode, Value), AppError> {
+    let rule = current_rule();
+    let event = fetch_event(tx, event_id).await?;
+    if event.status != "open" {
+        // 已被拆分（superseded）或关闭的事件不可再拆分；同 Idempotency-Key
+        // 的重放走幂等门，不会到达这里。
+        return Err(AppError::EventNotActive(event_id.to_string()));
+    }
+
+    // 原事件当前活动成员。
+    let members = sqlx::query_as::<_, MemberRow>(
+        "SELECT event_id, report_id, active, decided_by, rule_version, distance_m, time_diff_s, decided_at
+         FROM event_members WHERE event_id = ? AND active = 1 ORDER BY decided_at, report_id",
+    )
+    .bind(event_id)
+    .fetch_all(&mut **tx)
+    .await
+    .map_err(internal_err)?;
+    let member_ids: HashSet<&str> = members.iter().map(|m| m.report_id.as_str()).collect();
+
+    // 分区校验：每部分非空、报告必须是活动成员、跨部分不重复、并集恰好覆盖全部活动成员。
+    let mut covered: HashSet<&str> = HashSet::new();
+    for (idx, part) in req.parts.iter().enumerate() {
+        if part.report_ids.is_empty() {
+            return Err(AppError::InvalidSplitPartition(format!(
+                "part {idx} must not be empty"
+            )));
+        }
+        for rid in &part.report_ids {
+            if !member_ids.contains(rid.as_str()) {
+                return Err(AppError::InvalidSplitPartition(format!(
+                    "report {rid} is not an active member of event {event_id}"
+                )));
+            }
+            if !covered.insert(rid.as_str()) {
+                return Err(AppError::InvalidSplitPartition(format!(
+                    "report {rid} appears in more than one part"
+                )));
+            }
+        }
+    }
+    if covered.len() != member_ids.len() {
+        return Err(AppError::InvalidSplitPartition(
+            "parts must cover every active member exactly once".into(),
+        ));
+    }
+
+    let mut new_events: Vec<NewEventDto> = Vec::new();
+    for (idx, part) in req.parts.iter().enumerate() {
+        // 先停用旧归属，再写入新归属（部分唯一索引要求同一报告全库至多一个活动归属）。
+        for rid in &part.report_ids {
+            sqlx::query("UPDATE event_members SET active = 0 WHERE event_id = ? AND report_id = ?")
+                .bind(event_id)
+                .bind(rid)
+                .execute(&mut **tx)
+                .await
+                .map_err(internal_err)?;
+        }
+
+        let new_event_id = format!("EVT-{}", Uuid::new_v4());
+        let title = format!("拆分自 {event_id}（第 {} 部分）", idx + 1);
+        sqlx::query(
+            "INSERT INTO events (id, title, status, origin_event_id) VALUES (?, ?, 'open', ?)",
+        )
+        .bind(&new_event_id)
+        .bind(&title)
+        .bind(event_id)
+        .execute(&mut **tx)
+        .await
+        .map_err(internal_err)?;
+
+        // 部分内成员按 (发生时间, ID) 确定性排序：首成员为新事件锚点（无距离/时间差），
+        // 其余成员记录到部分内最近先行成员的实际距离与时间差。
+        let mut part_reports = Vec::new();
+        for rid in &part.report_ids {
+            part_reports.push(fetch_report(tx, rid).await?);
+        }
+        part_reports.sort_by(|a, b| {
+            a.occurred_at
+                .cmp(&b.occurred_at)
+                .then_with(|| a.id.cmp(&b.id))
+        });
+
+        let mut earlier: Vec<Obs> = Vec::new();
+        for r in &part_reports {
+            let obs = to_obs(r)?;
+            let (distance_m, time_diff_s, action) = match nearest_hit(&obs, &earlier) {
+                Some(hit) => (Some(hit.distance_m), Some(hit.time_diff_s), "split_move"),
+                None => (None, None, "split_seed_event"),
+            };
+            upsert_membership(
+                tx,
+                &new_event_id,
+                &r.id,
+                "manual",
+                rule.version,
+                distance_m,
+                time_diff_s,
+            )
+            .await?;
+            insert_audit(
+                tx,
+                AuditEntry {
+                    report_id: &r.id,
+                    event_id: Some(&new_event_id),
+                    from_event_id: Some(event_id),
+                    action,
+                    decided_by: "manual",
+                    rule_version: rule.version,
+                    distance_m,
+                    time_diff_s,
+                    reason: req.reason.as_deref(),
+                },
+            )
+            .await?;
+            earlier.push(obs);
+        }
+        new_events.push(NewEventDto {
+            event_id: new_event_id,
+            report_ids: part_reports.iter().map(|r| r.id.clone()).collect(),
+        });
+    }
+
+    // 原事件进入 superseded：自动关联与候选查询只扫描 status='open' 的事件，
+    // 因此它不会再被后续自动任务使用，拆分边界不会被自动合并跨越。
+    sqlx::query("UPDATE events SET status = 'superseded' WHERE id = ?")
+        .bind(event_id)
+        .execute(&mut **tx)
+        .await
+        .map_err(internal_err)?;
+
+    let resp = EventSplitResp {
+        original_event_id: event_id.to_string(),
+        original_status: "superseded".to_string(),
+        reason: req.reason.clone(),
+        rule_version: rule.version.to_string(),
+        new_events,
+    };
+    Ok((StatusCode::CREATED, json_body(&resp)?))
 }
