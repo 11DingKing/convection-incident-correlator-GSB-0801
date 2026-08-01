@@ -1,0 +1,707 @@
+use std::sync::Arc;
+
+use chrono::Utc;
+use serde::{Deserialize, Serialize};
+use sqlx::SqlitePool;
+use tokio::sync::Mutex;
+use uuid::Uuid;
+
+use crate::db::{self, models::row_to_report};
+use crate::domain::correlation::evaluate_candidates;
+use crate::domain::{CorrelationDecision, DecisionAction, Incident, Report};
+use crate::error::{AppError, AppResult, ErrorCode};
+
+#[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct DecisionSummary {
+    pub report_id: Uuid,
+    pub incident_id: Option<Uuid>,
+    pub reference_report_id: Option<Uuid>,
+    pub action: String,
+    pub distance_m: Option<f64>,
+    pub time_diff_seconds: Option<i64>,
+    pub rule_version: Option<String>,
+    pub reasoning: String,
+}
+
+impl From<CorrelationDecision> for DecisionSummary {
+    fn from(d: CorrelationDecision) -> Self {
+        Self {
+            report_id: d.report_id,
+            incident_id: d.incident_id,
+            reference_report_id: d.reference_report_id,
+            action: d.action.as_str().to_string(),
+            distance_m: d.distance_m,
+            time_diff_seconds: d.time_diff_seconds,
+            rule_version: d.rule_version,
+            reasoning: d.reasoning,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default, utoipa::ToSchema)]
+pub struct AutoCorrelationReport {
+    pub processed: usize,
+    pub linked: usize,
+    pub created_incidents: usize,
+    pub blocked: usize,
+    pub decisions: Vec<DecisionSummary>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct LinkResult {
+    pub report_id: Uuid,
+    pub incident_id: Uuid,
+    pub action: String,
+    pub decision: DecisionSummary,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct SplitResult {
+    pub report_id: Uuid,
+    pub old_incident_id: Uuid,
+    pub new_incident_id: Uuid,
+    pub action: String,
+    pub decision: DecisionSummary,
+}
+
+/// In-memory representation of an incident while auto-correlation is running.
+/// As reports are linked, they are appended to the relevant bucket so later
+/// reports in the same run can correlate against them.
+struct Bucket {
+    id: Uuid,
+    created_at: chrono::DateTime<Utc>,
+    reports: Vec<Report>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct CandidatePreview {
+    pub incident_id: Uuid,
+    pub reference_report_id: Uuid,
+    pub distance_m: f64,
+    pub time_diff_seconds: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct CandidatesReport {
+    pub report_id: Uuid,
+    pub rule_version: String,
+    pub time_window_seconds: i64,
+    pub distance_threshold_m: f64,
+    pub best_incident_id: Option<Uuid>,
+    pub candidates: Vec<CandidatePreview>,
+    pub blocked_incident_ids: Vec<Uuid>,
+    pub result: String,
+}
+
+#[derive(Clone)]
+pub struct CorrelationService {
+    pool: SqlitePool,
+    write_lock: Arc<Mutex<()>>,
+}
+
+impl CorrelationService {
+    pub fn new(pool: SqlitePool, write_lock: Arc<Mutex<()>>) -> Self {
+        Self { pool, write_lock }
+    }
+
+    /// Preview candidate incidents for a report without committing any
+    /// changes. Returns the ranked list of candidates that fall within both
+    /// the time and distance windows, plus blocked incident ids.
+    pub async fn preview_candidates(&self, report_id: Uuid) -> AppResult<CandidatesReport> {
+        // Read-only transaction for a consistent snapshot.
+        let mut tx = self.pool.begin().await?;
+
+        let report = db::get_report_tx(&mut tx, report_id)
+            .await?
+            .and_then(|r| row_to_report(&r))
+            .ok_or_else(|| {
+                AppError::new(
+                    ErrorCode::ReportNotFound,
+                    format!("report {report_id} not found"),
+                )
+            })?;
+
+        let rule_row = db::get_active_rule_tx(&mut tx).await?;
+        let rule = match rule_row {
+            Some(r) => db::models::row_to_rule(&r),
+            None => {
+                return Err(AppError::new(
+                    ErrorCode::InternalError,
+                    "no active correlation rule configured",
+                ))
+            }
+        };
+
+        let incidents = db::list_active_incidents_with_reports(&mut tx).await?;
+        let blocked_pairs = db::list_blocked_pairs(&mut tx).await?;
+        tx.rollback().await?;
+
+        let incident_refs: Vec<(Uuid, chrono::DateTime<Utc>, Vec<Report>)> = incidents
+            .iter()
+            .map(|(i, rs)| (i.id, i.created_at, rs.clone()))
+            .collect();
+
+        let blocked_incident_ids: Vec<Uuid> = blocked_pairs
+            .iter()
+            .filter(|(r, _)| *r == report_id)
+            .map(|(_, i)| *i)
+            .collect();
+
+        let mut candidates = Vec::new();
+        for (incident_id, created_at, reports) in &incident_refs {
+            if blocked_incident_ids.contains(incident_id) {
+                continue;
+            }
+            for reference in reports {
+                let distance_m = crate::domain::haversine_m(report.coords, reference.coords);
+                let time_diff_seconds =
+                    (report.incident_time - reference.incident_time).num_seconds();
+                if rule.is_time_within(time_diff_seconds) && rule.is_distance_within(distance_m) {
+                    candidates.push(crate::domain::Candidate {
+                        incident_id: *incident_id,
+                        reference_report_id: reference.id,
+                        distance_m,
+                        time_diff_seconds,
+                        incident_created_at: *created_at,
+                    });
+                }
+            }
+        }
+
+        candidates.sort_by(|a, b| a.compare(b));
+
+        let best = candidates.first().map(|c| c.incident_id);
+        let result = if best.is_some() {
+            "would_link".to_string()
+        } else if !blocked_incident_ids.is_empty() {
+            "blocked".to_string()
+        } else {
+            "would_create_incident".to_string()
+        };
+
+        Ok(CandidatesReport {
+            report_id,
+            rule_version: rule.version,
+            time_window_seconds: rule.time_window_seconds,
+            distance_threshold_m: rule.distance_threshold_m,
+            best_incident_id: best,
+            candidates: candidates
+                .into_iter()
+                .map(|c| CandidatePreview {
+                    incident_id: c.incident_id,
+                    reference_report_id: c.reference_report_id,
+                    distance_m: c.distance_m,
+                    time_diff_seconds: c.time_diff_seconds,
+                })
+                .collect(),
+            blocked_incident_ids,
+            result,
+        })
+    }
+
+    /// Run auto-correlation over all unlinked reports. Deterministic: reports
+    /// are processed in (incident_time, id) order and candidates are ranked by
+    /// (distance, |time_diff|, incident_created_at, incident_id).
+    pub async fn run_auto(&self) -> AppResult<AutoCorrelationReport> {
+        let _guard = self.write_lock.lock().await;
+        let mut tx = self.pool.begin().await?;
+
+        let rule = {
+            let row = db::get_active_rule_tx(&mut tx).await?;
+            match row {
+                Some(r) => db::models::row_to_rule(&r),
+                None => {
+                    return Err(AppError::new(
+                        ErrorCode::InternalError,
+                        "no active correlation rule configured",
+                    ))
+                }
+            }
+        };
+
+        let incidents = db::list_active_incidents_with_reports(&mut tx).await?;
+        let blocked_pairs = db::list_blocked_pairs(&mut tx).await?;
+        let unlinked_rows = db::list_unlinked_reports(&mut tx).await?;
+
+        let mut buckets: Vec<Bucket> = incidents
+            .into_iter()
+            .map(|(inc, reports)| Bucket {
+                id: inc.id,
+                created_at: inc.created_at,
+                reports,
+            })
+            .collect();
+
+        let unlinked: Vec<Report> = unlinked_rows.iter().filter_map(row_to_report).collect();
+
+        let mut report = AutoCorrelationReport {
+            processed: unlinked.len(),
+            ..Default::default()
+        };
+
+        for rep in &unlinked {
+            let incident_refs: Vec<(Uuid, chrono::DateTime<Utc>, Vec<Report>)> = buckets
+                .iter()
+                .map(|b| (b.id, b.created_at, b.reports.clone()))
+                .collect();
+
+            let eval = evaluate_candidates(rep, &incident_refs, &blocked_pairs, &rule);
+
+            match eval.candidate {
+                Some(candidate) => {
+                    // Link to existing incident.
+                    let linkage_id = Uuid::new_v4();
+                    db::link_report(
+                        &mut tx,
+                        linkage_id,
+                        candidate.incident_id,
+                        rep.id,
+                        "auto",
+                        None,
+                    )
+                    .await?;
+                    db::touch_incident(&mut tx, candidate.incident_id).await?;
+
+                    let decision = CorrelationDecision {
+                        id: Uuid::new_v4(),
+                        report_id: rep.id,
+                        incident_id: Some(candidate.incident_id),
+                        reference_report_id: Some(candidate.reference_report_id),
+                        action: DecisionAction::AutoLinked,
+                        distance_m: Some(candidate.distance_m),
+                        time_diff_seconds: Some(candidate.time_diff_seconds),
+                        rule_version: Some(rule.version.clone()),
+                        reasoning: eval.reason,
+                        idempotency_key: None,
+                        created_at: Utc::now(),
+                    };
+                    db::insert_decision(&mut tx, &decision).await?;
+                    report.linked += 1;
+                    report.decisions.push(DecisionSummary::from(decision));
+
+                    // Append to the in-memory bucket so later reports in this
+                    // run can correlate against this newly linked report.
+                    if let Some(b) = buckets.iter_mut().find(|b| b.id == candidate.incident_id) {
+                        b.reports.push(rep.clone());
+                    }
+                }
+                None => {
+                    if eval.action == DecisionAction::BlockedSplit {
+                        report.blocked += 1;
+                    }
+                    // Create a new incident for this report.
+                    let new_id = Uuid::new_v4();
+                    db::create_incident(&mut tx, new_id).await?;
+                    let linkage_id = Uuid::new_v4();
+                    db::link_report(&mut tx, linkage_id, new_id, rep.id, "auto", None).await?;
+
+                    let decision = CorrelationDecision {
+                        id: Uuid::new_v4(),
+                        report_id: rep.id,
+                        incident_id: Some(new_id),
+                        reference_report_id: None,
+                        action: if eval.action == DecisionAction::BlockedSplit {
+                            DecisionAction::BlockedSplit
+                        } else {
+                            DecisionAction::CreatedIncident
+                        },
+                        distance_m: None,
+                        time_diff_seconds: None,
+                        rule_version: Some(rule.version.clone()),
+                        reasoning: eval.reason,
+                        idempotency_key: None,
+                        created_at: Utc::now(),
+                    };
+                    db::insert_decision(&mut tx, &decision).await?;
+                    report.created_incidents += 1;
+                    report.decisions.push(DecisionSummary::from(decision));
+
+                    buckets.push(Bucket {
+                        id: new_id,
+                        created_at: Utc::now(),
+                        reports: vec![rep.clone()],
+                    });
+                }
+            }
+        }
+
+        tx.commit().await?;
+        Ok(report)
+    }
+
+    /// Manually link a report to an incident. The report must not be actively
+    /// owned by a *different* incident. Manual linking is permitted even if a
+    /// prior split blocked auto-merging for that pair, since this is a
+    /// deliberate operator action.
+    pub async fn manual_link(
+        &self,
+        report_id: Uuid,
+        incident_id: Uuid,
+        idempotency_key: Option<&str>,
+        request_fingerprint: &str,
+    ) -> AppResult<LinkResult> {
+        let _guard = self.write_lock.lock().await;
+
+        if let Some(key) = idempotency_key {
+            if let Some(existing) = db::get_idempotency_record(&self.pool, key).await? {
+                return replay_or_conflict(&existing, request_fingerprint);
+            }
+        }
+
+        let mut tx = self.pool.begin().await?;
+
+        if let Some(key) = idempotency_key {
+            if let Some(existing) = db::get_idempotency_record_tx(&mut tx, key).await? {
+                return replay_or_conflict(&existing, request_fingerprint);
+            }
+        }
+
+        let report = db::get_report_tx(&mut tx, report_id)
+            .await?
+            .and_then(|r| row_to_report(&r))
+            .ok_or_else(|| {
+                AppError::new(
+                    ErrorCode::ReportNotFound,
+                    format!("report {report_id} not found"),
+                )
+            })?;
+        let incident = db::get_incident_tx(&mut tx, incident_id)
+            .await?
+            .and_then(|r| db::models::row_to_incident(&r))
+            .ok_or_else(|| {
+                AppError::new(
+                    ErrorCode::IncidentNotFound,
+                    format!("incident {incident_id} not found"),
+                )
+            })?;
+
+        let active = db::get_active_linkage_tx(&mut tx, report_id).await?;
+        if let Some(link) = &active {
+            let current_incident = Uuid::parse_str(&link.incident_id)
+                .map_err(|_| AppError::internal("stored incident id is not a valid UUID"))?;
+            if current_incident != incident_id {
+                return Err(AppError::new(
+                    ErrorCode::ReportAlreadyOwned,
+                    format!(
+                        "report {report_id} is already linked to incident {current_incident}; split it first"
+                    ),
+                )
+                .with_details(serde_json::json!({
+                    "report_id": report_id,
+                    "current_incident_id": current_incident,
+                })));
+            }
+            // Already linked to the same incident: idempotent success.
+            let rule_row = db::get_active_rule_tx(&mut tx).await?;
+            let rule = match rule_row {
+                Some(r) => db::models::row_to_rule(&r),
+                None => {
+                    return Err(AppError::new(
+                        ErrorCode::InternalError,
+                        "no active correlation rule configured",
+                    ))
+                }
+            };
+            let decision = CorrelationDecision {
+                id: Uuid::new_v4(),
+                report_id,
+                incident_id: Some(incident_id),
+                reference_report_id: None,
+                action: DecisionAction::ManualLinked,
+                distance_m: None,
+                time_diff_seconds: None,
+                rule_version: Some(rule.version),
+                reasoning: format!(
+                    "Report {report_id} is already linked to incident {incident_id}; no change."
+                ),
+                idempotency_key: idempotency_key.map(|s| s.to_string()),
+                created_at: Utc::now(),
+            };
+            db::insert_decision(&mut tx, &decision).await?;
+            db::touch_incident(&mut tx, incident_id).await?;
+            tx.commit().await?;
+            return Ok(LinkResult {
+                report_id,
+                incident_id,
+                action: "already_linked".to_string(),
+                decision: DecisionSummary::from(decision),
+            });
+        }
+
+        let rule_row = db::get_active_rule_tx(&mut tx).await?;
+        let rule = match rule_row {
+            Some(r) => db::models::row_to_rule(&r),
+            None => {
+                return Err(AppError::new(
+                    ErrorCode::InternalError,
+                    "no active correlation rule configured",
+                ))
+            }
+        };
+
+        // Find the best reference report in the target incident for the audit
+        // trail (closest distance, deterministic). This is evidence only; the
+        // operator may manually link even outside the thresholds.
+        let reference = find_best_reference(&report, &incident, &mut tx).await?;
+        let (distance_m, time_diff_seconds) = match reference.as_ref() {
+            Some((rep, _)) => {
+                let d = crate::domain::haversine_m(report.coords, rep.coords);
+                let t = (report.incident_time - rep.incident_time).num_seconds();
+                (Some(d), Some(t))
+            }
+            None => (None, None),
+        };
+
+        let linkage_id = Uuid::new_v4();
+        db::link_report(
+            &mut tx,
+            linkage_id,
+            incident_id,
+            report_id,
+            "manual",
+            idempotency_key,
+        )
+        .await?;
+        db::touch_incident(&mut tx, incident_id).await?;
+
+        let reasoning = match reference.as_ref() {
+            Some((rep, _)) => format!(
+                "Manual link of report {report_id} to incident {incident_id} (reference report {}, {:.1}m, {}s).",
+                rep.id,
+                distance_m.unwrap_or_default(),
+                time_diff_seconds.unwrap_or_default()
+            ),
+            None => format!(
+                "Manual link of report {report_id} to incident {incident_id} (incident had no other reports)."
+            ),
+        };
+
+        let decision = CorrelationDecision {
+            id: Uuid::new_v4(),
+            report_id,
+            incident_id: Some(incident_id),
+            reference_report_id: reference.as_ref().map(|(r, _)| r.id),
+            action: DecisionAction::ManualLinked,
+            distance_m,
+            time_diff_seconds,
+            rule_version: Some(rule.version),
+            reasoning,
+            idempotency_key: idempotency_key.map(|s| s.to_string()),
+            created_at: Utc::now(),
+        };
+        db::insert_decision(&mut tx, &decision).await?;
+
+        let result = LinkResult {
+            report_id,
+            incident_id,
+            action: "linked".to_string(),
+            decision: DecisionSummary::from(decision.clone()),
+        };
+
+        if let Some(key) = idempotency_key {
+            let body = serde_json::to_string(&result).unwrap_or_else(|_| "{}".to_string());
+            db::insert_idempotency_record(&mut tx, key, request_fingerprint, 200, &body).await?;
+        }
+
+        tx.commit().await?;
+        Ok(result)
+    }
+
+    /// Manually split a report from an incident. A new incident is created for
+    /// the split-off report, and a `manual_split` decision is recorded that
+    /// blocks future auto-correlation from merging the pair back together.
+    pub async fn manual_split(
+        &self,
+        report_id: Uuid,
+        incident_id: Uuid,
+        idempotency_key: Option<&str>,
+        request_fingerprint: &str,
+    ) -> AppResult<SplitResult> {
+        let _guard = self.write_lock.lock().await;
+
+        if let Some(key) = idempotency_key {
+            if let Some(existing) = db::get_idempotency_record(&self.pool, key).await? {
+                return replay_or_conflict(&existing, request_fingerprint);
+            }
+        }
+
+        let mut tx = self.pool.begin().await?;
+
+        if let Some(key) = idempotency_key {
+            if let Some(existing) = db::get_idempotency_record_tx(&mut tx, key).await? {
+                return replay_or_conflict(&existing, request_fingerprint);
+            }
+        }
+
+        let _report = db::get_report_tx(&mut tx, report_id)
+            .await?
+            .and_then(|r| row_to_report(&r))
+            .ok_or_else(|| {
+                AppError::new(
+                    ErrorCode::ReportNotFound,
+                    format!("report {report_id} not found"),
+                )
+            })?;
+        let _incident = db::get_incident_tx(&mut tx, incident_id)
+            .await?
+            .and_then(|r| db::models::row_to_incident(&r))
+            .ok_or_else(|| {
+                AppError::new(
+                    ErrorCode::IncidentNotFound,
+                    format!("incident {incident_id} not found"),
+                )
+            })?;
+
+        let active = db::get_active_linkage_tx(&mut tx, report_id).await?;
+        match active {
+            Some(link) => {
+                let current = Uuid::parse_str(&link.incident_id)
+                    .map_err(|_| AppError::internal("stored incident id is not a valid UUID"))?;
+                if current != incident_id {
+                    return Err(AppError::new(
+                        ErrorCode::NotLinked,
+                        format!(
+                            "report {report_id} is not linked to incident {incident_id} (active link is to {current})"
+                        ),
+                    )
+                    .with_details(serde_json::json!({
+                        "report_id": report_id,
+                        "requested_incident_id": incident_id,
+                        "active_incident_id": current,
+                    })));
+                }
+            }
+            None => {
+                return Err(AppError::new(
+                    ErrorCode::NotLinked,
+                    format!("report {report_id} is not actively linked to any incident"),
+                )
+                .with_details(serde_json::json!({ "report_id": report_id })));
+            }
+        }
+
+        let rule_row = db::get_active_rule_tx(&mut tx).await?;
+        let rule = match rule_row {
+            Some(r) => db::models::row_to_rule(&r),
+            None => {
+                return Err(AppError::new(
+                    ErrorCode::InternalError,
+                    "no active correlation rule configured",
+                ))
+            }
+        };
+
+        let updated = db::deactivate_linkage(&mut tx, report_id, "manual_split").await?;
+        if updated == 0 {
+            return Err(AppError::new(
+                ErrorCode::NotLinked,
+                format!("report {report_id} had no active linkage to deactivate"),
+            ));
+        }
+
+        let new_incident_id = Uuid::new_v4();
+        db::create_incident(&mut tx, new_incident_id).await?;
+        let linkage_id = Uuid::new_v4();
+        db::link_report(
+            &mut tx,
+            linkage_id,
+            new_incident_id,
+            report_id,
+            "manual",
+            idempotency_key,
+        )
+        .await?;
+
+        let decision = CorrelationDecision {
+            id: Uuid::new_v4(),
+            report_id,
+            incident_id: Some(incident_id),
+            reference_report_id: None,
+            action: DecisionAction::ManualSplit,
+            distance_m: None,
+            time_diff_seconds: None,
+            rule_version: Some(rule.version),
+            reasoning: format!(
+                "Manual split of report {report_id} from incident {incident_id}; new incident {new_incident_id} created. Auto re-merge is blocked for this pair."
+            ),
+            idempotency_key: idempotency_key.map(|s| s.to_string()),
+            created_at: Utc::now(),
+        };
+        db::insert_decision(&mut tx, &decision).await?;
+
+        let result = SplitResult {
+            report_id,
+            old_incident_id: incident_id,
+            new_incident_id,
+            action: "split".to_string(),
+            decision: DecisionSummary::from(decision.clone()),
+        };
+
+        if let Some(key) = idempotency_key {
+            let body = serde_json::to_string(&result).unwrap_or_else(|_| "{}".to_string());
+            db::insert_idempotency_record(&mut tx, key, request_fingerprint, 200, &body).await?;
+        }
+
+        tx.commit().await?;
+        Ok(result)
+    }
+}
+
+/// Find the report inside an incident that is closest to `report` (distance,
+/// then |time diff|, then id). Returns the reference report and distance.
+async fn find_best_reference(
+    report: &Report,
+    incident: &Incident,
+    tx: &mut sqlx::Transaction<'static, sqlx::Sqlite>,
+) -> AppResult<Option<(Report, f64)>> {
+    let rows = sqlx::query_as::<_, db::models::ReportRow>(
+        r#"SELECT r.* FROM reports r
+           JOIN incident_reports ir ON ir.report_id = r.id
+           WHERE ir.incident_id = ?1 AND ir.active = 1
+           ORDER BY r.incident_time ASC, r.id ASC"#,
+    )
+    .bind(incident.id.to_string())
+    .fetch_all(&mut **tx)
+    .await?;
+
+    let mut best: Option<(Report, f64, i64)> = None;
+    for row in &rows {
+        let rep = match row_to_report(row) {
+            Some(r) => r,
+            None => continue,
+        };
+        let d = crate::domain::haversine_m(report.coords, rep.coords);
+        let t = (report.incident_time - rep.incident_time)
+            .num_seconds()
+            .abs();
+        let replace = match &best {
+            None => true,
+            Some((_, bd, bt)) => {
+                d < *bd || (d == *bd && t < *bt) || (d == *bd && t == *bt && rep.id < report.id)
+            }
+        };
+        if replace {
+            best = Some((rep, d, t));
+        }
+    }
+    Ok(best.map(|(r, d, _)| (r, d)))
+}
+
+/// Replay a stored idempotent response or reject a key reused with a different
+/// request fingerprint.
+fn replay_or_conflict<T: serde::de::DeserializeOwned>(
+    existing: &db::models::IdempotencyRow,
+    request_fingerprint: &str,
+) -> AppResult<T> {
+    if existing.request_hash != request_fingerprint {
+        return Err(AppError::new(
+            ErrorCode::IdempotencyConflict,
+            "idempotency key was already used with a different request body",
+        )
+        .with_details(serde_json::json!({
+            "idempotency_key": existing.idempotency_key,
+        })));
+    }
+    serde_json::from_str(&existing.response_body)
+        .map_err(|e| AppError::internal(format!("failed to replay idempotent response: {e}")))
+}
