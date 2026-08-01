@@ -115,6 +115,8 @@ pub struct EventDto {
     pub status: String,
     /// 拆分产生的新事件记录其来源事件，用于事件世系追溯。
     pub origin_event_id: Option<String>,
+    /// 拆分家族 ID：同一次拆分（及其级联拆分）产生的部分共享该 ID，合并时同族即拒绝。
+    pub split_family_id: Option<String>,
     pub created_at: String,
 }
 
@@ -148,6 +150,8 @@ pub struct AuditDto {
     pub event_id: Option<String>,
     /// 成员迁移的来源事件（拆分动作时有值）。
     pub from_event_id: Option<String>,
+    /// 产生该审计记录的幂等命令 ID（Idempotency-Key）。
+    pub command_id: Option<String>,
     pub decided_by: String,
     pub rule_version: String,
     pub distance_m: Option<f64>,
@@ -195,4 +199,23 @@ pub struct EventSplitResp {
     pub reason: Option<String>,
     pub rule_version: String,
     pub new_events: Vec<NewEventDto>,
+}
+
+// ---------- 事件合并 ----------
+
+#[derive(Debug, Clone, Deserialize, Serialize, utoipa::ToSchema)]
+pub struct EventMergeReq {
+    /// 待合并的活动事件 ID（至少 2 个、互不重复）。
+    pub event_ids: Vec<String>,
+    pub reason: Option<String>,
+}
+
+#[derive(Debug, Serialize, utoipa::ToSchema)]
+pub struct EventMergeResp {
+    pub merged_event_id: String,
+    /// 被合并并置为 superseded 的原事件（确定性排序）。
+    pub merged_from_event_ids: Vec<String>,
+    pub member_count: i64,
+    pub reason: Option<String>,
+    pub rule_version: String,
 }

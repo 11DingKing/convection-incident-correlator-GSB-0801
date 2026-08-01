@@ -584,6 +584,7 @@ async fn openapi_document_is_served() {
         "/api/v1/events/{eventId}/reports",
         "/api/v1/events/{eventId}/split",
         "/api/v1/correlations/auto",
+        "/api/v1/correlations/merge",
     ] {
         assert!(body["paths"][path].is_object(), "missing path {path}");
     }
@@ -796,4 +797,181 @@ async fn event_split_split01_audited_replayed_and_concurrent_safe() {
     assert_eq!(body["error"]["code"], "INVALID_SPLIT_PARTITION");
     let (status, _) = event_status(&t.app, part_b).await;
     assert_eq!(status, "open");
+}
+
+// ---------- 场景 10：merge-02 拆分保护 + merge-03 合并，乱序重放顺序无关 ----------
+
+async fn merge_cmd(
+    app: &Router,
+    key: &str,
+    event_ids: &[&str],
+    reason: &str,
+) -> (StatusCode, Value) {
+    call(
+        app,
+        "POST",
+        "/api/v1/correlations/merge",
+        Some(json!({ "event_ids": event_ids, "reason": reason })),
+        Some(key),
+    )
+    .await
+}
+
+#[tokio::test]
+async fn merge_split_protected_and_merge_unprotected_with_out_of_order_replays() {
+    let t = setup().await;
+    run_auto(&t.app, "auto-1").await;
+    let original = active_event_of(&t.app, "RPT-MDJ-0001").await.unwrap();
+
+    // split-01 产生两个受保护事件。
+    let (s, split_resp) = call(
+        &t.app,
+        "POST",
+        &format!("/api/v1/events/{original}/split"),
+        Some(split01_payload()),
+        Some("split-01"),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED);
+    let part_a = split_resp["new_events"][0]["event_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let part_b = split_resp["new_events"][1]["event_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // 两个未受保护的活动事件（相距约 6.7km，自动任务各自成事件）。
+    for (id, lon, at) in [
+        ("N1", 135.00, "2026-08-02T03:00:00+08:00"),
+        ("N2", 135.09, "2026-08-02T03:05:00+08:00"),
+    ] {
+        call(
+            &t.app,
+            "POST",
+            "/api/v1/reports",
+            Some(post_report(id, lon, 48.0, at)),
+            Some(&format!("k-{id}")),
+        )
+        .await;
+    }
+    run_auto(&t.app, "auto-north").await;
+    let e_n1 = active_event_of(&t.app, "N1").await.unwrap();
+    let e_n2 = active_event_of(&t.app, "N2").await.unwrap();
+    assert_ne!(e_n1, e_n2);
+
+    // 乱序并发：merge-02（受保护，必败）、merge-03 重放、merge-02 重放、merge-03（首次）。
+    let protected_pair = [part_a.as_str(), part_b.as_str()];
+    let mergeable_pair = [e_n1.as_str(), e_n2.as_str()];
+    let (m2_first, m3_replay, m2_replay, m3_first) = tokio::join!(
+        merge_cmd(&t.app, "merge-02", &protected_pair, "试图撤销 split-01"),
+        merge_cmd(
+            &t.app,
+            "merge-03",
+            &mergeable_pair,
+            "确认同一过程，予以合并"
+        ),
+        merge_cmd(&t.app, "merge-02", &protected_pair, "试图撤销 split-01"),
+        merge_cmd(
+            &t.app,
+            "merge-03",
+            &mergeable_pair,
+            "确认同一过程，予以合并"
+        ),
+    );
+
+    // merge-02：拆分保护稳定错误，两次结果一致（与执行顺序无关）。
+    for (status, body) in [&m2_first, &m2_replay] {
+        assert_eq!(*status, StatusCode::CONFLICT, "body: {body}");
+        assert_eq!(body["error"]["code"], "MERGE_SPLIT_PROTECTED");
+        assert_eq!(
+            body["error"]["details"]["split_family_id"],
+            Value::String(original.clone())
+        );
+    }
+    assert_eq!(
+        serde_json::to_string(&m2_first.1).unwrap(),
+        serde_json::to_string(&m2_replay.1).unwrap()
+    );
+
+    // merge-03：两次返回逐字节一致（重放保留首次的 merged_event_id）。
+    for (status, body) in [&m3_first, &m3_replay] {
+        assert_eq!(*status, StatusCode::CREATED, "body: {body}");
+    }
+    assert_eq!(
+        serde_json::to_string(&m3_first.1).unwrap(),
+        serde_json::to_string(&m3_replay.1).unwrap()
+    );
+    let merged_id = m3_first.1["merged_event_id"].as_str().unwrap().to_string();
+    let mut from_ids = m3_first.1["merged_from_event_ids"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap().to_string())
+        .collect::<Vec<_>>();
+    from_ids.sort();
+    let mut expect_ids = vec![e_n1.clone(), e_n2.clone()];
+    expect_ids.sort();
+    assert_eq!(from_ids, expect_ids);
+    assert_eq!(m3_first.1["member_count"], 2);
+    assert_eq!(m3_first.1["rule_version"], "convective-correlation/v1.0.0");
+
+    // 源事件 superseded，合并事件 open。
+    for eid in [&e_n1, &e_n2] {
+        let (status, _) = event_status(&t.app, eid).await;
+        assert_eq!(status, "superseded");
+    }
+    let (status, detail) = event_status(&t.app, &merged_id).await;
+    assert_eq!(status, "open");
+    assert_eq!(detail["members"].as_array().unwrap().len(), 2);
+
+    // 活动归属不因执行顺序改变：牡丹江仍按 split-01 分区，N1/N2 在合并事件。
+    assert_eq!(
+        active_event_of(&t.app, "RPT-MDJ-0001").await.unwrap(),
+        part_a
+    );
+    assert_eq!(
+        active_event_of(&t.app, "RPT-MDJ-0002").await.unwrap(),
+        part_b
+    );
+    assert_eq!(active_event_of(&t.app, "N1").await.unwrap(), merged_id);
+    assert_eq!(active_event_of(&t.app, "N2").await.unwrap(), merged_id);
+
+    // 审计路径保留原事件、新事件、规则版本与命令 ID。
+    let (_, expl) = call(&t.app, "GET", "/api/v1/reports/N2/correlation", None, None).await;
+    let history = expl["history"].as_array().unwrap();
+    let merged = history
+        .iter()
+        .find(|h| h["action"] == "merge_move" || h["action"] == "merge_seed_event")
+        .expect("merge audit entry missing");
+    assert_eq!(merged["from_event_id"], e_n2);
+    assert_eq!(merged["event_id"], merged_id);
+    assert_eq!(merged["command_id"], "merge-03");
+    assert_eq!(merged["rule_version"], "convective-correlation/v1.0.0");
+    assert!(merged["reason"].as_str().unwrap().contains("合并"));
+    // 受保护事件无 merge 审计（merge-02 被拒绝，未产生任何状态变化）。
+    let (_, expl_a) = call(
+        &t.app,
+        "GET",
+        "/api/v1/reports/RPT-MDJ-0001/correlation",
+        None,
+        None,
+    )
+    .await;
+    assert!(expl_a["history"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|h| h["action"] != "merge_move" && h["action"] != "merge_seed_event"));
+
+    // 合并涉及 superseded 事件（不同幂等键）→ 稳定错误码。
+    let (status, body) = merge_cmd(&t.app, "merge-04", &[&original, &part_a], "x").await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(body["error"]["code"], "EVENT_NOT_ACTIVE");
+
+    // 合并请求不合法（不足两个事件）→ 稳定错误码。
+    let (status, body) = merge_cmd(&t.app, "merge-05", &[&part_a], "x").await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(body["error"]["code"], "INVALID_REQUEST");
 }

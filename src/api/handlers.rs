@@ -71,6 +71,7 @@ fn event_dto(e: &EventRow) -> EventDto {
         title: e.title.clone(),
         status: e.status.clone(),
         origin_event_id: e.origin_event_id.clone(),
+        split_family_id: e.split_family_id.clone(),
         created_at: e.created_at.clone(),
     }
 }
@@ -88,7 +89,7 @@ fn link_dto(m: &MemberRow) -> LinkDto {
 }
 
 const REPORT_COLS: &str = "id, source, kind, lon, lat, occurred_at, idempotency_key, created_at";
-const EVENT_COLS: &str = "id, title, status, origin_event_id, created_at";
+const EVENT_COLS: &str = "id, title, status, origin_event_id, split_family_id, created_at";
 
 async fn fetch_report(tx: &mut Transaction<'_, Sqlite>, id: &str) -> Result<ReportRow, AppError> {
     sqlx::query_as::<_, ReportRow>(&format!("SELECT {REPORT_COLS} FROM reports WHERE id = ?"))
@@ -198,11 +199,12 @@ async fn upsert_membership(
     }
 }
 
-/// 一次关联/拆分决策的审计记录。
+/// 一次关联/拆分/合并决策的审计记录。
 struct AuditEntry<'a> {
     report_id: &'a str,
     event_id: Option<&'a str>,
     from_event_id: Option<&'a str>,
+    command_id: Option<&'a str>,
     action: &'a str,
     decided_by: &'a str,
     rule_version: &'a str,
@@ -217,12 +219,13 @@ async fn insert_audit(
 ) -> Result<(), AppError> {
     sqlx::query(
         "INSERT INTO correlation_audit
-           (report_id, event_id, from_event_id, action, decided_by, rule_version, distance_m, time_diff_s, reason)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+           (report_id, event_id, from_event_id, command_id, action, decided_by, rule_version, distance_m, time_diff_s, reason)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
     )
     .bind(entry.report_id)
     .bind(entry.event_id)
     .bind(entry.from_event_id)
+    .bind(entry.command_id)
     .bind(entry.action)
     .bind(entry.decided_by)
     .bind(entry.rule_version)
@@ -457,7 +460,7 @@ pub async fn auto_correlate(
     match idempotency_gate(&pool, &key, "POST /api/v1/correlations/auto", &payload).await? {
         Idem::Replay(status, body) => Ok((status, Json(body))),
         Idem::Proceed(mut tx) => {
-            let result = auto_correlate_in_tx(&mut tx).await;
+            let result = auto_correlate_in_tx(&mut tx, &key).await;
             match result {
                 Ok((status, body)) => {
                     idempotency_commit(tx, &key, status, &body).await?;
@@ -474,6 +477,7 @@ pub async fn auto_correlate(
 
 async fn auto_correlate_in_tx(
     tx: &mut Transaction<'_, Sqlite>,
+    command_id: &str,
 ) -> Result<(StatusCode, Value), AppError> {
     let rule = current_rule();
 
@@ -563,6 +567,7 @@ async fn auto_correlate_in_tx(
                         report_id: &report.id,
                         event_id: Some(&event_id),
                         from_event_id: None,
+                        command_id: Some(command_id),
                         action: "auto_assign",
                         decided_by: "auto",
                         rule_version: rule.version,
@@ -598,6 +603,7 @@ async fn auto_correlate_in_tx(
                         report_id: &report.id,
                         event_id: Some(&event_id),
                         from_event_id: None,
+                        command_id: Some(command_id),
                         action: "auto_seed_event",
                         decided_by: "auto",
                         rule_version: rule.version,
@@ -666,7 +672,7 @@ pub async fn manual_assign(
     match idempotency_gate(&pool, &key, &endpoint, &payload).await? {
         Idem::Replay(status, body) => Ok((status, Json(body))),
         Idem::Proceed(mut tx) => {
-            let result = manual_assign_in_tx(&mut tx, &event_id, &req).await;
+            let result = manual_assign_in_tx(&mut tx, &event_id, &req, &key).await;
             match result {
                 Ok((status, body)) => {
                     idempotency_commit(tx, &key, status, &body).await?;
@@ -685,6 +691,7 @@ async fn manual_assign_in_tx(
     tx: &mut Transaction<'_, Sqlite>,
     event_id: &str,
     req: &ManualAssignReq,
+    command_id: &str,
 ) -> Result<(StatusCode, Value), AppError> {
     let rule = current_rule();
     fetch_event(tx, event_id).await?;
@@ -730,6 +737,7 @@ async fn manual_assign_in_tx(
             report_id: &req.report_id,
             event_id: Some(event_id),
             from_event_id: None,
+            command_id: Some(command_id),
             action: "manual_assign",
             decided_by: "manual",
             rule_version: rule.version,
@@ -785,7 +793,7 @@ pub async fn split_report(
     match idempotency_gate(&pool, &key, &endpoint, &payload).await? {
         Idem::Replay(status, body) => Ok((status, Json(body))),
         Idem::Proceed(mut tx) => {
-            let result = split_report_in_tx(&mut tx, &report_id, &req).await;
+            let result = split_report_in_tx(&mut tx, &report_id, &req, &key).await;
             match result {
                 Ok((status, body)) => {
                     idempotency_commit(tx, &key, status, &body).await?;
@@ -804,6 +812,7 @@ async fn split_report_in_tx(
     tx: &mut Transaction<'_, Sqlite>,
     report_id: &str,
     req: &SplitReq,
+    command_id: &str,
 ) -> Result<(StatusCode, Value), AppError> {
     let rule = current_rule();
     fetch_report(tx, report_id).await?;
@@ -838,6 +847,7 @@ async fn split_report_in_tx(
             report_id,
             event_id: Some(&active.event_id),
             from_event_id: None,
+            command_id: Some(command_id),
             action: "manual_split",
             decided_by: "manual",
             rule_version: rule.version,
@@ -951,7 +961,7 @@ pub async fn get_explanation(
     let active = fetch_active_member(&mut tx, &report_id).await?;
     let excluded = is_excluded(&mut tx, &report_id).await?;
     let history = sqlx::query_as::<_, AuditRow>(
-        "SELECT seq, report_id, event_id, from_event_id, action, decided_by, rule_version, distance_m, time_diff_s, reason, decided_at
+        "SELECT seq, report_id, event_id, from_event_id, command_id, action, decided_by, rule_version, distance_m, time_diff_s, reason, decided_at
          FROM correlation_audit WHERE report_id = ? ORDER BY seq",
     )
     .bind(&report_id)
@@ -974,6 +984,7 @@ pub async fn get_explanation(
                 action: a.action.clone(),
                 event_id: a.event_id.clone(),
                 from_event_id: a.from_event_id.clone(),
+                command_id: a.command_id.clone(),
                 decided_by: a.decided_by.clone(),
                 rule_version: a.rule_version.clone(),
                 distance_m: a.distance_m,
@@ -1022,7 +1033,7 @@ pub async fn split_event(
     match idempotency_gate(&pool, &key, &endpoint, &payload).await? {
         Idem::Replay(status, body) => Ok((status, Json(body))),
         Idem::Proceed(mut tx) => {
-            let result = split_event_in_tx(&mut tx, &event_id, &req).await;
+            let result = split_event_in_tx(&mut tx, &event_id, &req, &key).await;
             match result {
                 Ok((status, body)) => {
                     idempotency_commit(tx, &key, status, &body).await?;
@@ -1041,6 +1052,7 @@ async fn split_event_in_tx(
     tx: &mut Transaction<'_, Sqlite>,
     event_id: &str,
     req: &EventSplitReq,
+    command_id: &str,
 ) -> Result<(StatusCode, Value), AppError> {
     let rule = current_rule();
     let event = fetch_event(tx, event_id).await?;
@@ -1049,6 +1061,12 @@ async fn split_event_in_tx(
         // 的重放走幂等门，不会到达这里。
         return Err(AppError::EventNotActive(event_id.to_string()));
     }
+    // 拆分家族：级联拆分时继承原家族，首次拆分时以原事件 ID 为家族。
+    // 合并命令据此实施拆分保护（同族事件不得合并）。
+    let split_family_id = event
+        .split_family_id
+        .clone()
+        .unwrap_or_else(|| event.id.clone());
 
     // 原事件当前活动成员。
     let members = sqlx::query_as::<_, MemberRow>(
@@ -1103,11 +1121,13 @@ async fn split_event_in_tx(
         let new_event_id = format!("EVT-{}", Uuid::new_v4());
         let title = format!("拆分自 {event_id}（第 {} 部分）", idx + 1);
         sqlx::query(
-            "INSERT INTO events (id, title, status, origin_event_id) VALUES (?, ?, 'open', ?)",
+            "INSERT INTO events (id, title, status, origin_event_id, split_family_id)
+             VALUES (?, ?, 'open', ?, ?)",
         )
         .bind(&new_event_id)
         .bind(&title)
         .bind(event_id)
+        .bind(&split_family_id)
         .execute(&mut **tx)
         .await
         .map_err(internal_err)?;
@@ -1147,6 +1167,7 @@ async fn split_event_in_tx(
                     report_id: &r.id,
                     event_id: Some(&new_event_id),
                     from_event_id: Some(event_id),
+                    command_id: Some(command_id),
                     action,
                     decided_by: "manual",
                     rule_version: rule.version,
@@ -1178,6 +1199,201 @@ async fn split_event_in_tx(
         reason: req.reason.clone(),
         rule_version: rule.version.to_string(),
         new_events,
+    };
+    Ok((StatusCode::CREATED, json_body(&resp)?))
+}
+
+// ---------- 事件合并 ----------
+
+#[utoipa::path(
+    post,
+    path = "/api/v1/correlations/merge",
+    tag = "correlation",
+    request_body = EventMergeReq,
+    params(("Idempotency-Key" = String, Header, description = "幂等键（命令 ID，写入审计）")),
+    responses(
+        (status = 201, description = "合并完成：源事件 superseded，成员迁入新活动事件", body = EventMergeResp),
+        (status = 200, description = "幂等重放", body = EventMergeResp),
+        (status = 400, description = "请求不合法", body = crate::error::ErrorBody),
+        (status = 404, description = "事件不存在", body = crate::error::ErrorBody),
+        (status = 409, description = "事件非活动 / 拆分保护拒绝", body = crate::error::ErrorBody),
+    )
+)]
+pub async fn merge_events(
+    State(pool): State<SqlitePool>,
+    headers: HeaderMap,
+    Json(req): Json<EventMergeReq>,
+) -> Result<(StatusCode, Json<Value>), AppError> {
+    let key = idem_key(&headers)?;
+    // 纯校验先行：至少两个互不重复的事件 ID。
+    let distinct: HashSet<&str> = req.event_ids.iter().map(String::as_str).collect();
+    if req.event_ids.len() < 2 || distinct.len() != req.event_ids.len() {
+        return Err(AppError::InvalidRequest(
+            "event_ids must contain at least two distinct event ids".into(),
+        ));
+    }
+    let payload = json_body(&req)?;
+    match idempotency_gate(&pool, &key, "POST /api/v1/correlations/merge", &payload).await? {
+        Idem::Replay(status, body) => Ok((status, Json(body))),
+        Idem::Proceed(mut tx) => {
+            let result = merge_events_in_tx(&mut tx, &req, &key).await;
+            match result {
+                Ok((status, body)) => {
+                    idempotency_commit(tx, &key, status, &body).await?;
+                    Ok((status, Json(body)))
+                }
+                Err(e) => {
+                    let _ = tx.rollback().await;
+                    Err(e)
+                }
+            }
+        }
+    }
+}
+
+async fn merge_events_in_tx(
+    tx: &mut Transaction<'_, Sqlite>,
+    req: &EventMergeReq,
+    command_id: &str,
+) -> Result<(StatusCode, Value), AppError> {
+    let rule = current_rule();
+    // 确定性处理顺序：与调用方传入顺序无关。
+    let mut event_ids = req.event_ids.clone();
+    event_ids.sort();
+
+    let mut events = Vec::with_capacity(event_ids.len());
+    for id in &event_ids {
+        let e = fetch_event(tx, id).await?;
+        if e.status != "open" {
+            return Err(AppError::EventNotActive(id.clone()));
+        }
+        events.push(e);
+    }
+
+    // 拆分保护：任意两个源事件共享同一拆分家族即拒绝（防止撤销人工拆分边界）。
+    // 与执行顺序无关：家族集合校验是纯函数。
+    let mut families: HashSet<&str> = HashSet::new();
+    for e in &events {
+        if let Some(f) = e.split_family_id.as_deref() {
+            if !families.insert(f) {
+                let conflicting: Vec<String> = events
+                    .iter()
+                    .filter(|x| x.split_family_id.as_deref() == Some(f))
+                    .map(|x| x.id.clone())
+                    .collect();
+                return Err(AppError::MergeSplitProtected {
+                    family: f.to_string(),
+                    event_ids: conflicting,
+                });
+            }
+        }
+    }
+    // 合并结果继承家族：恰好一个非空家族时继承，否则无家族。
+    let merged_family: Option<String> = match families.len() {
+        1 => events
+            .iter()
+            .find_map(|e| e.split_family_id.clone())
+            .filter(|f| families.contains(f.as_str())),
+        _ => None,
+    };
+
+    let merged_id = format!("EVT-{}", Uuid::new_v4());
+    let title = format!("合并自 {}", event_ids.join(" + "));
+    sqlx::query(
+        "INSERT INTO events (id, title, status, origin_event_id, split_family_id)
+         VALUES (?, ?, 'open', NULL, ?)",
+    )
+    .bind(&merged_id)
+    .bind(&title)
+    .bind(&merged_family)
+    .execute(&mut **tx)
+    .await
+    .map_err(internal_err)?;
+
+    // 全部源事件的活动成员，按 (发生时间, ID) 全局确定性排序后迁入：
+    // 首成员为合并事件锚点（无距离/时间差），其余记录到最近先行成员的实际值。
+    let mut all_members: Vec<(String, ReportRow)> = Vec::new(); // (源事件 ID, 报告)
+    for e in &events {
+        let rows = sqlx::query_as::<_, ReportRow>(&format!(
+            "SELECT {REPORT_COLS} FROM reports r
+                 JOIN event_members m ON m.report_id = r.id
+                 WHERE m.event_id = ? AND m.active = 1"
+        ))
+        .bind(&e.id)
+        .fetch_all(&mut **tx)
+        .await
+        .map_err(internal_err)?;
+        for r in rows {
+            all_members.push((e.id.clone(), r));
+        }
+    }
+    all_members.sort_by(|(_, a), (_, b)| {
+        a.occurred_at
+            .cmp(&b.occurred_at)
+            .then_with(|| a.id.cmp(&b.id))
+    });
+
+    // 先停用源事件的全部旧归属（部分唯一索引：一条报告全库至多一个活动归属）。
+    for e in &events {
+        sqlx::query("UPDATE event_members SET active = 0 WHERE event_id = ? AND active = 1")
+            .bind(&e.id)
+            .execute(&mut **tx)
+            .await
+            .map_err(internal_err)?;
+    }
+
+    let mut earlier: Vec<Obs> = Vec::new();
+    for (from_event_id, r) in &all_members {
+        let obs = to_obs(r)?;
+        let (distance_m, time_diff_s, action) = match nearest_hit(&obs, &earlier) {
+            Some(hit) => (Some(hit.distance_m), Some(hit.time_diff_s), "merge_move"),
+            None => (None, None, "merge_seed_event"),
+        };
+        upsert_membership(
+            tx,
+            &merged_id,
+            &r.id,
+            "manual",
+            rule.version,
+            distance_m,
+            time_diff_s,
+        )
+        .await?;
+        insert_audit(
+            tx,
+            AuditEntry {
+                report_id: &r.id,
+                event_id: Some(&merged_id),
+                from_event_id: Some(from_event_id),
+                command_id: Some(command_id),
+                action,
+                decided_by: "manual",
+                rule_version: rule.version,
+                distance_m,
+                time_diff_s,
+                reason: req.reason.as_deref(),
+            },
+        )
+        .await?;
+        earlier.push(obs);
+    }
+
+    // 源事件进入 superseded，不再参与自动关联。
+    for e in &events {
+        sqlx::query("UPDATE events SET status = 'superseded' WHERE id = ?")
+            .bind(&e.id)
+            .execute(&mut **tx)
+            .await
+            .map_err(internal_err)?;
+    }
+
+    let member_count = i64::try_from(all_members.len()).unwrap_or(i64::MAX);
+    let resp = EventMergeResp {
+        merged_event_id: merged_id,
+        merged_from_event_ids: event_ids,
+        member_count,
+        reason: req.reason.clone(),
+        rule_version: rule.version.to_string(),
     };
     Ok((StatusCode::CREATED, json_body(&resp)?))
 }

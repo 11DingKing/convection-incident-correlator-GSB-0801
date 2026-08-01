@@ -44,6 +44,11 @@ pub enum AppError {
     EventNotActive(String),
     #[error("invalid split partition: {0}")]
     InvalidSplitPartition(String),
+    #[error("merge refused by split protection: events {event_ids:?} share split family {family}")]
+    MergeSplitProtected {
+        family: String,
+        event_ids: Vec<String>,
+    },
     #[error("idempotency key {0} was already used with a different payload")]
     IdempotencyConflict(String),
     #[error("internal error: {0}")]
@@ -65,6 +70,7 @@ impl AppError {
             Self::ReportNotInEvent(_) => "REPORT_NOT_IN_EVENT",
             Self::EventNotActive(_) => "EVENT_NOT_ACTIVE",
             Self::InvalidSplitPartition(_) => "INVALID_SPLIT_PARTITION",
+            Self::MergeSplitProtected { .. } => "MERGE_SPLIT_PROTECTED",
             Self::IdempotencyConflict(_) => "IDEMPOTENCY_CONFLICT",
             Self::Internal(_) => "INTERNAL_ERROR",
         }
@@ -82,6 +88,7 @@ impl AppError {
             | Self::ReportAlreadyAssigned { .. }
             | Self::ReportNotInEvent(_)
             | Self::EventNotActive(_)
+            | Self::MergeSplitProtected { .. }
             | Self::IdempotencyConflict(_) => StatusCode::CONFLICT,
             Self::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
         }
@@ -95,6 +102,10 @@ impl AppError {
             } => Some(serde_json::json!({
                 "report_id": report_id,
                 "event_id": event_id,
+            })),
+            Self::MergeSplitProtected { family, event_ids } => Some(serde_json::json!({
+                "split_family_id": family,
+                "event_ids": event_ids,
             })),
             _ => None,
         }
