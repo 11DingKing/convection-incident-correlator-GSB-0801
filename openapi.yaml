@@ -128,6 +128,26 @@ paths:
           content:
             application/json:
               schema: { $ref: "#/components/schemas/Error" }
+  /incidents/{id}/lineage:
+    get:
+      summary: Audit lineage for an incident
+      description: >
+        Returns the incident's audit path: the incidents it descended from and the
+        incidents it was superseded into. Each record preserves the parent and child
+        incident ids, the command id, and the rule version.
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+      responses:
+        "200":
+          description: Lineage records.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/LineageResponse" }
+        "404":
+          description: Incident not found.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
   /correlate:
     post:
       summary: Run an automatic correlation pass
@@ -182,6 +202,42 @@ paths:
               schema: { $ref: "#/components/schemas/Error" }
         "422":
           description: Groups do not exactly partition the incident's members.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+  /merge:
+    post:
+      summary: Merge active incidents into one new active incident
+      description: >
+        Merges two or more active incidents into a single new active incident
+        (`<command_id>::merged`), superseding the sources. Rejected with a stable
+        `CONFLICT_MERGE_PROTECTED` error if any cross-incident report pair was manually
+        separated by a split, so split protection can never be undone by a merge.
+        Order-independent (the source list is de-duplicated and sorted) and idempotent:
+        replaying the same `command_id` returns the first response verbatim.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/MergeRequest" }
+      responses:
+        "200":
+          description: Incidents merged.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/MergeResponse" }
+        "404":
+          description: A source incident was not found.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+        "409":
+          description: A source incident is not active, or split protection blocks the merge.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+        "422":
+          description: Fewer than two distinct incidents supplied.
           content:
             application/json:
               schema: { $ref: "#/components/schemas/Error" }
@@ -267,6 +323,46 @@ components:
           items: { type: string }
           example: ["split-01::1", "split-01::2"]
         rule_version: { type: string }
+    MergeRequest:
+      type: object
+      required: [incident_ids, command_id]
+      properties:
+        incident_ids:
+          type: array
+          description: "Active incidents to merge (order-independent)."
+          items: { type: string }
+          example: ["auto::RPT-MDJ-0001", "auto::RPT-YB-0001"]
+        command_id: { type: string, description: "Idempotency key; also seeds the merged incident id." }
+    MergeResponse:
+      type: object
+      properties:
+        source_incident_ids:
+          type: array
+          items: { type: string }
+          description: "Superseded sources, sorted for a stable response."
+        new_incident_id: { type: string, example: "merge-03::merged" }
+        rule_version: { type: string }
+    LineageEntry:
+      type: object
+      properties:
+        parent_incident_id: { type: string }
+        child_incident_id: { type: string }
+        command_id: { type: string }
+        rule_version: { type: string }
+        created_at: { type: string, format: date-time }
+    LineageResponse:
+      type: object
+      properties:
+        incident_id: { type: string }
+        kind: { type: string, enum: [auto, manual] }
+        status: { type: string, enum: [active, superseded] }
+        rule_version: { type: string }
+        descended_from:
+          type: array
+          items: { $ref: "#/components/schemas/LineageEntry" }
+        superseded_into:
+          type: array
+          items: { $ref: "#/components/schemas/LineageEntry" }
     ExplanationHop:
       type: object
       properties:
@@ -297,10 +393,12 @@ components:
             - VALIDATION_INVALID_TIMESTAMP
             - VALIDATION_MISSING_FIELD
             - VALIDATION_INVALID_PARTITION
+            - VALIDATION_INVALID_MERGE
             - NOT_FOUND_REPORT
             - NOT_FOUND_INCIDENT
             - NOT_FOUND_EXPLANATION_PATH
             - CONFLICT_INCIDENT_NOT_ACTIVE
+            - CONFLICT_MERGE_PROTECTED
             - INTERNAL_DATABASE
             - INTERNAL_MIGRATION
             - INTERNAL_IO

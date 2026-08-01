@@ -39,6 +39,12 @@ pub enum AppError {
     #[error("split groups must exactly partition the incident's active members: {0}")]
     InvalidPartition(String),
 
+    #[error("merge request is invalid: {0}")]
+    InvalidMerge(String),
+
+    #[error("merge is blocked by split protection: {0}")]
+    MergeProtected(String),
+
     #[error("database error")]
     Database(#[from] sqlx::Error),
 
@@ -65,6 +71,8 @@ impl AppError {
             AppError::NoExplanationPath(_) => "NOT_FOUND_EXPLANATION_PATH",
             AppError::IncidentNotActive(_) => "CONFLICT_INCIDENT_NOT_ACTIVE",
             AppError::InvalidPartition(_) => "VALIDATION_INVALID_PARTITION",
+            AppError::InvalidMerge(_) => "VALIDATION_INVALID_MERGE",
+            AppError::MergeProtected(_) => "CONFLICT_MERGE_PROTECTED",
             AppError::Database(_) => "INTERNAL_DATABASE",
             AppError::Migration(_) => "INTERNAL_MIGRATION",
             AppError::Io(_) => "INTERNAL_IO",
@@ -79,11 +87,12 @@ impl AppError {
             | AppError::InvalidLatitude(_)
             | AppError::InvalidTimestamp(_)
             | AppError::InvalidPartition(_)
+            | AppError::InvalidMerge(_)
             | AppError::MissingField(_) => StatusCode::UNPROCESSABLE_ENTITY,
             AppError::ReportNotFound(_)
             | AppError::IncidentNotFound(_)
             | AppError::NoExplanationPath(_) => StatusCode::NOT_FOUND,
-            AppError::IncidentNotActive(_) => StatusCode::CONFLICT,
+            AppError::IncidentNotActive(_) | AppError::MergeProtected(_) => StatusCode::CONFLICT,
             AppError::Database(_)
             | AppError::Migration(_)
             | AppError::Io(_)

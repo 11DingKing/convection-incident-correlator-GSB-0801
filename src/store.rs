@@ -29,7 +29,7 @@ use crate::domain::{metrics, parse_rfc3339, CorrelationMetrics, Position, RULE_V
 use crate::error::{AppError, AppResult};
 use crate::models::{
     Candidate, CandidatesResponse, ExplanationHop, ExplanationResponse, IncidentView, IngestReport,
-    ReportView, SplitResponse,
+    LineageEntry, LineageResponse, MergeResponse, ReportView, SplitResponse,
 };
 
 /// Application state shared across handlers.
@@ -503,11 +503,12 @@ impl Store {
             }
 
             sqlx::query(
-                "INSERT INTO incident_lineage (parent_incident_id, child_incident_id, command_id, created_at)\n                 VALUES (?1, ?2, ?3, ?4)",
+                "INSERT INTO incident_lineage (parent_incident_id, child_incident_id, command_id, rule_version, created_at)\n                 VALUES (?1, ?2, ?3, ?4, ?5)",
             )
             .bind(incident_id)
             .bind(&new_id)
             .bind(command_id)
+            .bind(RULE_VERSION)
             .bind(&now)
             .execute(&mut *tx)
             .await?;
@@ -548,6 +549,214 @@ impl Store {
 
         tx.commit().await?;
         Ok(response)
+    }
+
+    // ---- manual merge ----------------------------------------------------
+
+    /// Merge two or more active incidents into one new active incident. Rejected with a
+    /// stable `CONFLICT_MERGE_PROTECTED` error if any cross-incident report pair was
+    /// manually separated by a split, so split protection can never be undone by a merge.
+    /// Idempotent by `command_id`; the new incident id is `{command_id}::merged`.
+    /// Order-independent: the source list is de-duplicated and sorted before use.
+    pub async fn merge(
+        &self,
+        incident_ids: &[String],
+        command_id: &str,
+    ) -> AppResult<MergeResponse> {
+        let _guard = self.write_lock.lock().await;
+
+        if let Some(stored) = self.replay_command(command_id).await? {
+            let resp: MergeResponse = serde_json::from_str(&stored)
+                .map_err(|e| AppError::Internal(format!("corrupt command record: {e}")))?;
+            return Ok(resp);
+        }
+
+        // Normalize sources: de-duplicate and sort so the outcome is order-independent.
+        let mut sources: Vec<String> = incident_ids.to_vec();
+        sources.sort();
+        sources.dedup();
+        if sources.len() < 2 {
+            return Err(AppError::InvalidMerge(
+                "at least two distinct incidents are required".to_string(),
+            ));
+        }
+
+        // All sources must exist and be active.
+        for id in &sources {
+            let status: Option<String> = sqlx::query("SELECT status FROM incidents WHERE id = ?1")
+                .bind(id)
+                .fetch_optional(&self.pool)
+                .await?
+                .map(|r| r.get::<String, _>("status"));
+            match status.as_deref() {
+                None => return Err(AppError::IncidentNotFound(id.clone())),
+                Some("active") => {}
+                Some(_) => return Err(AppError::IncidentNotActive(id.clone())),
+            }
+        }
+
+        // Gather each source's active member reports.
+        let mut members_by_incident: BTreeMap<String, Vec<ReportRow>> = BTreeMap::new();
+        for id in &sources {
+            let rows = sqlx::query(
+                "SELECT r.id, r.source, r.category, r.longitude, r.latitude, r.observed_at, r.observed_ms\n                 FROM incident_reports ir JOIN reports r ON r.id = ir.report_id\n                 WHERE ir.incident_id = ?1 AND ir.active = 1",
+            )
+            .bind(id)
+            .fetch_all(&self.pool)
+            .await?;
+            members_by_incident.insert(id.clone(), rows.into_iter().map(row_to_report).collect());
+        }
+
+        // Split protection: reject if any cross-incident report pair is manually separated.
+        let separated = self.separated_pairs().await?;
+        for i in 0..sources.len() {
+            for j in (i + 1)..sources.len() {
+                for a in &members_by_incident[&sources[i]] {
+                    for b in &members_by_incident[&sources[j]] {
+                        let pair = canonical(&a.id, &b.id);
+                        if separated.contains(&pair) {
+                            return Err(AppError::MergeProtected(format!(
+                                "reports {} and {} were manually separated by a split",
+                                pair.0, pair.1
+                            )));
+                        }
+                    }
+                }
+            }
+        }
+
+        // Deterministic new incident id and anchor (earliest report across all sources).
+        let new_id = format!("{command_id}::merged");
+        let mut all_members: Vec<ReportRow> = members_by_incident
+            .values()
+            .flat_map(|v| v.iter().cloned())
+            .collect();
+        all_members.sort_by(|a, b| {
+            a.observed_ms
+                .cmp(&b.observed_ms)
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        let anchor = all_members
+            .first()
+            .map(|r| r.id.clone())
+            .unwrap_or_else(|| new_id.clone());
+
+        let now = Utc::now().to_rfc3339();
+        let mut tx = self.pool.begin().await?;
+
+        // Supersede each source and deactivate its memberships.
+        for id in &sources {
+            sqlx::query(
+                "UPDATE incidents SET status = 'superseded', superseded_at = ?1 WHERE id = ?2",
+            )
+            .bind(&now)
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
+            sqlx::query(
+                "UPDATE incident_reports SET active = 0, left_at = ?1 WHERE incident_id = ?2 AND active = 1",
+            )
+            .bind(&now)
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
+        }
+
+        // Create the merged incident (manual, active).
+        sqlx::query(
+            "INSERT INTO incidents (id, kind, status, anchor_report_id, rule_version, created_at)\n             VALUES (?1, 'manual', 'active', ?2, ?3, ?4)",
+        )
+        .bind(&new_id)
+        .bind(&anchor)
+        .bind(RULE_VERSION)
+        .bind(&now)
+        .execute(&mut *tx)
+        .await?;
+
+        for m in &all_members {
+            sqlx::query(
+                "INSERT INTO incident_reports (incident_id, report_id, active, rule_version, joined_at)\n                 VALUES (?1, ?2, 1, ?3, ?4)",
+            )
+            .bind(&new_id)
+            .bind(&m.id)
+            .bind(RULE_VERSION)
+            .bind(&now)
+            .execute(&mut *tx)
+            .await?;
+        }
+
+        // Audit: one lineage record per (source -> merged), with rule version and command id.
+        for id in &sources {
+            sqlx::query(
+                "INSERT INTO incident_lineage (parent_incident_id, child_incident_id, command_id, rule_version, created_at)\n                 VALUES (?1, ?2, ?3, ?4, ?5)",
+            )
+            .bind(id)
+            .bind(&new_id)
+            .bind(command_id)
+            .bind(RULE_VERSION)
+            .bind(&now)
+            .execute(&mut *tx)
+            .await?;
+        }
+
+        let response = MergeResponse {
+            source_incident_ids: sources.clone(),
+            new_incident_id: new_id,
+            rule_version: RULE_VERSION.to_string(),
+        };
+        let payload = serde_json::to_string(&response)
+            .map_err(|e| AppError::Internal(format!("failed to serialize response: {e}")))?;
+        self.record_command(&mut tx, command_id, "merge", 200, &payload, &now)
+            .await?;
+
+        tx.commit().await?;
+        Ok(response)
+    }
+
+    /// Audit lineage for an incident: what it descended from and what superseded it.
+    pub async fn lineage(&self, incident_id: &str) -> AppResult<LineageResponse> {
+        let head = sqlx::query("SELECT kind, status, rule_version FROM incidents WHERE id = ?1")
+            .bind(incident_id)
+            .fetch_optional(&self.pool)
+            .await?;
+        let head = match head {
+            Some(h) => h,
+            None => return Err(AppError::IncidentNotFound(incident_id.to_string())),
+        };
+
+        let descended_from = self.lineage_rows("child_incident_id", incident_id).await?;
+        let superseded_into = self.lineage_rows("parent_incident_id", incident_id).await?;
+
+        Ok(LineageResponse {
+            incident_id: incident_id.to_string(),
+            kind: head.get::<String, _>("kind"),
+            status: head.get::<String, _>("status"),
+            rule_version: head.get::<String, _>("rule_version"),
+            descended_from,
+            superseded_into,
+        })
+    }
+
+    async fn lineage_rows(&self, column: &str, incident_id: &str) -> AppResult<Vec<LineageEntry>> {
+        // `column` is a fixed internal literal ("child_incident_id"/"parent_incident_id"),
+        // never user input, so this format is safe and stable.
+        let sql = format!(
+            "SELECT parent_incident_id, child_incident_id, command_id, rule_version, created_at\n             FROM incident_lineage WHERE {column} = ?1\n             ORDER BY parent_incident_id ASC, child_incident_id ASC"
+        );
+        let rows = sqlx::query(&sql)
+            .bind(incident_id)
+            .fetch_all(&self.pool)
+            .await?;
+        Ok(rows
+            .into_iter()
+            .map(|r| LineageEntry {
+                parent_incident_id: r.get("parent_incident_id"),
+                child_incident_id: r.get("child_incident_id"),
+                command_id: r.get("command_id"),
+                rule_version: r.get("rule_version"),
+                created_at: r.get("created_at"),
+            })
+            .collect())
     }
 
     // ---- incident detail & explanation -----------------------------------

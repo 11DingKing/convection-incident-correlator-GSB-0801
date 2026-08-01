@@ -98,6 +98,49 @@ pub struct SplitResponse {
     pub rule_version: String,
 }
 
+/// Merge two or more active incidents into a single new active incident.
+/// Rejected with a stable error if any cross-incident report pair was manually separated
+/// (i.e. the incidents came from a split), so split protection cannot be undone by a merge.
+#[derive(Debug, Deserialize)]
+pub struct MergeRequest {
+    /// The active incidents to merge (order-independent).
+    pub incident_ids: Vec<String>,
+    /// Required idempotency key; also seeds the deterministic new incident id.
+    pub command_id: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MergeResponse {
+    /// The superseded source incidents, sorted for a stable, order-independent response.
+    pub source_incident_ids: Vec<String>,
+    pub new_incident_id: String,
+    pub rule_version: String,
+}
+
+/// One audit record: which incident superseded which, under what command and rule.
+#[derive(Debug, Serialize)]
+pub struct LineageEntry {
+    pub parent_incident_id: String,
+    pub child_incident_id: String,
+    pub command_id: String,
+    pub rule_version: String,
+    pub created_at: String,
+}
+
+/// Audit lineage for an incident: the parents it descended from and the children it was
+/// superseded into. Preserves original + new incident ids, rule version and command id.
+#[derive(Debug, Serialize)]
+pub struct LineageResponse {
+    pub incident_id: String,
+    pub kind: String,
+    pub status: String,
+    pub rule_version: String,
+    /// Records where this incident is the child (i.e. what it was formed from).
+    pub descended_from: Vec<LineageEntry>,
+    /// Records where this incident is the parent (i.e. what superseded it).
+    pub superseded_into: Vec<LineageEntry>,
+}
+
 /// One hop along the explanation path.
 #[derive(Debug, Serialize)]
 pub struct ExplanationHop {

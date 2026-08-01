@@ -9,7 +9,7 @@ use crate::domain::RULE_VERSION;
 use crate::error::AppResult;
 use crate::models::{
     CandidatesResponse, CorrelateResponse, ExplanationResponse, IncidentView, IngestReport,
-    SplitRequest, SplitResponse,
+    LineageResponse, MergeRequest, MergeResponse, SplitRequest, SplitResponse,
 };
 use crate::store::Store;
 
@@ -22,8 +22,10 @@ pub fn router(store: Store) -> Router {
         .route("/reports/:id/candidates", get(get_candidates))
         .route("/reports/:id/explanation", get(get_explanation))
         .route("/incidents/:id", get(get_incident))
+        .route("/incidents/:id/lineage", get(get_lineage))
         .route("/correlate", post(run_correlate))
         .route("/split", post(run_split))
+        .route("/merge", post(run_merge))
         .with_state(store)
 }
 
@@ -69,12 +71,20 @@ async fn get_explanation(
     Ok(Json(store.explain(&id).await?))
 }
 
-/// GET /incidents/:id — incident detail (id == anchor report id).
+/// GET /incidents/:id — incident detail (surrogate incident id).
 async fn get_incident(
     State(store): State<Store>,
     Path(id): Path<String>,
 ) -> AppResult<Json<IncidentView>> {
     Ok(Json(store.incident(&id).await?))
+}
+
+/// GET /incidents/:id/lineage — audit path (parents, children, rule version, command id).
+async fn get_lineage(
+    State(store): State<Store>,
+    Path(id): Path<String>,
+) -> AppResult<Json<LineageResponse>> {
+    Ok(Json(store.lineage(&id).await?))
 }
 
 /// POST /correlate — run an automatic correlation pass. Idempotent via command_id.
@@ -106,5 +116,15 @@ async fn run_split(
     let resp = store
         .split(&req.incident_id, &req.groups, &req.command_id)
         .await?;
+    Ok(Json(resp))
+}
+
+/// POST /merge — merge active incidents into one new active incident. Rejected with a
+/// stable error if split protection applies. Idempotent via command_id.
+async fn run_merge(
+    State(store): State<Store>,
+    Json(req): Json<MergeRequest>,
+) -> AppResult<Json<MergeResponse>> {
+    let resp = store.merge(&req.incident_ids, &req.command_id).await?;
     Ok(Json(resp))
 }

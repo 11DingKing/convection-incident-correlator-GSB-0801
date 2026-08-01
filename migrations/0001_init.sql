@@ -78,11 +78,13 @@ CREATE TABLE separations (
     PRIMARY KEY (report_lo, report_hi)
 );
 
--- Lineage: which incident superseded which, and by what command.
+-- Lineage: which incident superseded which, by what command and rule version.
+-- Preserves the full audit path across splits and merges (parent, child, rule, command).
 CREATE TABLE incident_lineage (
     parent_incident_id TEXT NOT NULL REFERENCES incidents (id) ON DELETE CASCADE,
     child_incident_id  TEXT NOT NULL REFERENCES incidents (id) ON DELETE CASCADE,
     command_id         TEXT NOT NULL,
+    rule_version       TEXT NOT NULL,
     created_at         TEXT NOT NULL,
     PRIMARY KEY (parent_incident_id, child_incident_id)
 );

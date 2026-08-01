@@ -50,6 +50,23 @@ incident transitions to `superseded`.
 - **Idempotent**: replaying `split-01` returns the first response verbatim — the same
   two new incident ids — even though the parent is now `superseded`.
 
+## Manual merge
+
+`POST /merge` merges two or more *active* incidents into a single new *active* incident
+(`{command_id}::merged`), superseding the sources. It is **blocked by split protection**:
+if any cross-incident report pair was manually separated by a split, the merge is
+rejected with a stable `CONFLICT_MERGE_PROTECTED` (409) — so a merge can never undo a
+split. It is **order-independent** (the source list is de-duplicated and sorted) and
+**idempotent** (replaying the same `command_id`, even with the ids reordered, returns the
+first response verbatim). Every applied merge records one lineage row per
+`source → merged` with the command id and rule version.
+
+## Audit lineage
+
+`GET /incidents/{id}/lineage` returns the incident's audit path — the incidents it
+`descended_from` and the incidents it was `superseded_into` — each record preserving the
+original and new incident ids, the `command_id`, and the `rule_version`.
+
 ## Invariants and guarantees
 
 - **One active membership per report** — enforced by a partial unique index
@@ -96,8 +113,10 @@ Yanbian pair correlates into `auto::RPT-YB-0001`.
 | GET  | `/reports/{id}/candidates` | Candidate correlations with metrics. |
 | GET  | `/reports/{id}/explanation` | Why the report joined its incident. |
 | GET  | `/incidents/{id}` | Incident detail (surrogate incident id). |
+| GET  | `/incidents/{id}/lineage` | Audit path (parents, children, rule, command). |
 | POST | `/correlate` | Run an automatic correlation pass. |
 | POST | `/split` | Partition an active incident into new active incidents. |
+| POST | `/merge` | Merge active incidents (blocked by split protection). |
 
 Full contract: [`openapi.yaml`](./openapi.yaml).
 
@@ -105,9 +124,10 @@ Full contract: [`openapi.yaml`](./openapi.yaml).
 
 `VALIDATION_INVALID_LONGITUDE`, `VALIDATION_INVALID_LATITUDE`,
 `VALIDATION_INVALID_TIMESTAMP`, `VALIDATION_MISSING_FIELD`,
-`VALIDATION_INVALID_PARTITION`, `NOT_FOUND_REPORT`, `NOT_FOUND_INCIDENT`,
-`NOT_FOUND_EXPLANATION_PATH`, `CONFLICT_INCIDENT_NOT_ACTIVE`, `INTERNAL_DATABASE`,
-`INTERNAL_MIGRATION`, `INTERNAL_IO`, `INTERNAL`.
+`VALIDATION_INVALID_PARTITION`, `VALIDATION_INVALID_MERGE`, `NOT_FOUND_REPORT`,
+`NOT_FOUND_INCIDENT`, `NOT_FOUND_EXPLANATION_PATH`, `CONFLICT_INCIDENT_NOT_ACTIVE`,
+`CONFLICT_MERGE_PROTECTED`, `INTERNAL_DATABASE`, `INTERNAL_MIGRATION`, `INTERNAL_IO`,
+`INTERNAL`.
 
 A longitude/latitude swap is caught by `VALIDATION_INVALID_LATITUDE` because the
 inverted value falls outside `[-90, 90]`.
@@ -144,6 +164,17 @@ curl -s -X POST localhost:8080/split -H 'content-type: application/json' -d '{
   "groups": [["RPT-MDJ-0001"], ["RPT-MDJ-0002", "RPT-MDJ-0003"]],
   "command_id": "split-01"
 }' | jq
+
+# merge-02 tries to re-merge the split -> stable CONFLICT_MERGE_PROTECTED (409)
+curl -s -X POST localhost:8080/merge -H 'content-type: application/json' -d '{
+  "incident_ids": ["split-01::1", "split-01::2"], "command_id": "merge-02"
+}' | jq
+
+# merge-03 merges two unprotected incidents -> merge-03::merged; then inspect its lineage
+curl -s -X POST localhost:8080/merge -H 'content-type: application/json' -d '{
+  "incident_ids": ["split-01::2", "auto::RPT-YB-0001"], "command_id": "merge-03"
+}' | jq
+curl -s localhost:8080/incidents/merge-03::merged/lineage | jq
 ```
 
 ## Layout
@@ -154,7 +185,7 @@ migrations/0001_init.sql   schema: incidents (kind/status), one-active-membershi
 src/domain.rs              pure rule logic (validation, haversine, thresholds)
 src/error.rs               typed errors + stable codes + HTTP mapping
 src/models.rs              request/response DTOs
-src/store.rs               persistence + deterministic correlation & partition-split engine
+src/store.rs               persistence + deterministic correlate / split / merge engine
 src/api.rs                 Axum router + handlers
 src/seed.rs                the five seed reports
 src/lib.rs / src/main.rs   wiring and entrypoint
