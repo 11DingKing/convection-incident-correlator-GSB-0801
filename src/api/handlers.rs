@@ -5,7 +5,7 @@ use crate::domain::error::AppResult;
 use crate::service::{
     AppState, AutoCorrelateResponse, CandidateResponse, CorrelationView, CreateReport,
     ExplanationResponse, IncidentDetail, IncidentView, ManualMergeRequest, ReportView,
-    SplitRequest,
+    SplitBatchRequest, SplitBatchResponse, SplitRequest,
 };
 use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode};
@@ -15,9 +15,7 @@ use chrono::Utc;
 use utoipa::ToSchema;
 
 fn idempotency_key(headers: &HeaderMap) -> Option<&str> {
-    headers
-        .get("idempotency-key")
-        .and_then(|v| v.to_str().ok())
+    headers.get("idempotency-key").and_then(|v| v.to_str().ok())
 }
 
 #[derive(serde::Serialize, utoipa::ToSchema)]
@@ -117,9 +115,7 @@ pub async fn report_history(
 }
 
 #[utoipa::path(get, path = "/api/incidents", responses((status = 200, body = Vec<IncidentView>)))]
-pub async fn list_incidents(
-    State(state): State<AppState>,
-) -> AppResult<Json<Vec<IncidentView>>> {
+pub async fn list_incidents(State(state): State<AppState>) -> AppResult<Json<Vec<IncidentView>>> {
     Ok(Json(state.list_incidents().await?))
 }
 
@@ -236,6 +232,29 @@ pub async fn post_merge(
     Ok(Json(view).into_response())
 }
 
+#[utoipa::path(
+    post,
+    path = "/api/incidents/split-batch",
+    request_body = SplitBatchRequest,
+    responses(
+        (status = 200, body = SplitBatchResponse),
+        (status = 404, description = "源事件不存在或非活动"),
+        (status = 409, description = "报告归属不匹配 / 幂等键冲突")
+    )
+)]
+pub async fn post_split_batch(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<SplitBatchRequest>,
+) -> AppResult<Json<SplitBatchResponse>> {
+    let body_bytes = serde_json::to_vec(&req)
+        .map_err(|e| crate::domain::error::DomainError::Internal(e.to_string()))?;
+    let body_hash = idempotency::hash_body(&body_bytes);
+    let key = idempotency_key(&headers);
+    let view = state.split_batch(&req, key, &body_hash, Utc::now()).await?;
+    Ok(Json(view))
+}
+
 fn build_cached(status: u16, body: String) -> Response {
     let code = StatusCode::from_u16(status).unwrap_or(StatusCode::OK);
     match serde_json::from_str::<serde_json::Value>(&body) {
@@ -256,5 +275,6 @@ pub fn routes() -> axum::Router<AppState> {
         .route("/api/incidents/{id}", get(get_incident))
         .route("/api/correlate", post(run_correlate))
         .route("/api/incidents/split", post(post_split))
+        .route("/api/incidents/split-batch", post(post_split_batch))
         .route("/api/incidents/merge", post(post_merge))
 }

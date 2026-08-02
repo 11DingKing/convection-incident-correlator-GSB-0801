@@ -1,9 +1,9 @@
 //! 稳定错误码定义。所有可恢复错误统一使用这些码，保证错误码不随调度顺序漂移。
 
 use axum::{
-    Json,
     http::StatusCode,
     response::{IntoResponse, Response},
+    Json,
 };
 use serde::Serialize;
 
@@ -45,10 +45,9 @@ impl ErrorCode {
     #[must_use]
     pub const fn http_status(self) -> StatusCode {
         match self {
-            Self::InvalidCoordinate
-            | Self::InvalidTime
-            | Self::InvalidId
-            | Self::MissingField => StatusCode::BAD_REQUEST,
+            Self::InvalidCoordinate | Self::InvalidTime | Self::InvalidId | Self::MissingField => {
+                StatusCode::BAD_REQUEST
+            }
             Self::ReportNotFound | Self::IncidentNotFound => StatusCode::NOT_FOUND,
             Self::ReportAlreadyExists
             | Self::ReportAlreadyAssigned

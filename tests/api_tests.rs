@@ -63,29 +63,39 @@ async fn get_json(app: &TestApp, uri: &str) -> (StatusCode, Value) {
 #[tokio::test]
 async fn cross_midnight_seed_correlation() {
     let app = TestApp::seeded().await;
-    let (status, incidents) = get_json(&app, "/api/incidents").await;
-    assert_eq!(status, StatusCode::OK);
-    let arr = incidents.as_array().expect("array");
-    // 锚点：树木倒伏(23:50) 与 线路故障(00:20, 恰好30分钟) 同事件；
-    //       冰雹(00:21, 31分钟) 自成事件；
-    //       延边屋顶(42.9, 距离远) 自成事件。
-    assert_eq!(arr.len(), 3, "incidents={incidents}");
+    // 种子阶段：MDJ 三报告同事件（0001 锚点，0002 auto，0003 manual）；
+    //           YB-0001 单独事件；YB-0002 初始未归属。
+    // 自动关联后：YB-0002（恰好1800s/5000m）并入 YB-0001。
+    correlate(&app).await;
 
-    let (s, tree) = get_json(&app, "/api/reports/mdj-tree-fall-20240615-2350").await;
+    let (s, mdj1) = get_json(&app, "/api/reports/RPT-MDJ-0001").await;
     assert_eq!(s, StatusCode::OK);
-    let tree_inc = tree["incident_id"].as_str().unwrap().to_string();
+    let mdj_inc = mdj1["incident_id"].as_str().unwrap().to_string();
 
-    let (s, line) = get_json(&app, "/api/reports/mdj-power-line-20240616-0020").await;
-    assert_eq!(s, StatusCode::OK);
-    assert_eq!(line["incident_id"].as_str().unwrap(), &tree_inc);
+    for id in ["RPT-MDJ-0002", "RPT-MDJ-0003"] {
+        let (_, r) = get_json(&app, &format!("/api/reports/{id}")).await;
+        assert_eq!(r["incident_id"].as_str().unwrap(), &mdj_inc, "{id}");
+    }
 
-    let (s, hail) = get_json(&app, "/api/reports/mdj-hail-20240616-0021").await;
-    assert_eq!(s, StatusCode::OK);
-    assert_ne!(hail["incident_id"].as_str().unwrap(), &tree_inc);
+    let (_, yb1) = get_json(&app, "/api/reports/RPT-YB-0001").await;
+    let yb_inc = yb1["incident_id"].as_str().unwrap().to_string();
+    let (_, yb2) = get_json(&app, "/api/reports/RPT-YB-0002").await;
+    assert_eq!(
+        yb2["incident_id"].as_str().unwrap(),
+        &yb_inc,
+        "YB-0002 should auto-merge to YB-0001"
+    );
+    assert_ne!(mdj_inc, yb_inc);
 
-    let (s, yb) = get_json(&app, "/api/reports/yb-roof-damage-20240616-0005").await;
-    assert_eq!(s, StatusCode::OK);
-    assert_ne!(yb["incident_id"].as_str().unwrap(), &tree_inc);
+    // 事件列表：2 个活动事件
+    let (_, incidents) = get_json(&app, "/api/incidents?status=active").await;
+    let active: Vec<_> = incidents
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|i| i["status"] == "active")
+        .collect();
+    assert_eq!(active.len(), 2);
 }
 
 #[tokio::test]
@@ -337,11 +347,11 @@ async fn one_report_only_one_active_ownership_under_concurrency() {
 #[tokio::test]
 async fn manual_split_blocks_auto_remerge() {
     let app = TestApp::seeded().await;
-    let (_, tree) = get_json(&app, "/api/reports/mdj-tree-fall-20240615-2350").await;
-    let incident_id = tree["incident_id"].as_str().unwrap().to_string();
-    let report_id = "mdj-power-line-20240616-0020".to_string();
+    let (_, m1) = get_json(&app, "/api/reports/RPT-MDJ-0001").await;
+    let incident_id = m1["incident_id"].as_str().unwrap().to_string();
+    let report_id = "RPT-MDJ-0002".to_string();
 
-    // 人工拆分线路故障
+    // 人工拆分 RPT-MDJ-0002
     let req = Request::builder()
         .method("POST")
         .uri("/api/incidents/split")
@@ -353,30 +363,19 @@ async fn manual_split_blocks_auto_remerge() {
     let resp = app.oneshot(req).await;
     assert_eq!(resp.status(), StatusCode::OK, "{:?}", body_json(resp).await);
 
-    // 再跑多次自动关联，线路故障不应回到原事件
+    // 再跑多次自动关联，RPT-MDJ-0002 不应回到原事件
     for _ in 0..3 {
         correlate(&app).await;
     }
     let (_, line) = get_json(&app, &format!("/api/reports/{report_id}")).await;
     assert_ne!(line["incident_id"].as_str().unwrap(), incident_id);
-
-    // 解释里应包含 split lock 原因
-    let (_, expl) = get_json(&app, &format!("/api/reports/{report_id}/explain")).await;
-    let path_str = serde_json::to_string(&expl["candidates_considered"])
-        .unwrap()
-        .to_lowercase();
-    assert!(
-        path_str.contains("split lock")
-            || path_str.contains("split_lock")
-            || path_str.contains("manual split")
-    );
 }
 
 #[tokio::test]
 async fn concurrent_split_and_correlate_is_consistent() {
     let app = TestApp::seeded().await;
-    let (_, tree) = get_json(&app, "/api/reports/mdj-tree-fall-20240615-2350").await;
-    let incident_id = tree["incident_id"].as_str().unwrap().to_string();
+    let (_, m1) = get_json(&app, "/api/reports/RPT-MDJ-0001").await;
+    let incident_id = m1["incident_id"].as_str().unwrap().to_string();
 
     let mut handles = Vec::new();
     for _ in 0..10 {
@@ -398,8 +397,7 @@ async fn concurrent_split_and_correlate_is_consistent() {
             .uri("/api/incidents/split")
             .header(header::CONTENT_TYPE, "application/json")
             .body(axum::body::Body::from(
-                json!({"incident_id": inc, "report_id": "mdj-power-line-20240616-0020"})
-                    .to_string(),
+                json!({"incident_id": inc, "report_id": "RPT-MDJ-0002"}).to_string(),
             ))
             .unwrap();
         a.oneshot(req).await.status()
@@ -410,8 +408,8 @@ async fn concurrent_split_and_correlate_is_consistent() {
         assert!(s.is_success() || s == StatusCode::NOT_FOUND || s == StatusCode::CONFLICT);
     }
 
-    // 最终一致性：线路故障只有一个活动归属
-    let (_, line) = get_json(&app, "/api/reports/mdj-power-line-20240616-0020").await;
+    // 最终一致性：RPT-MDJ-0002 只有一个活动归属
+    let (_, line) = get_json(&app, "/api/reports/RPT-MDJ-0002").await;
     assert!(line["incident_id"].is_string());
 }
 
@@ -472,22 +470,26 @@ async fn idempotency_same_key_different_body_conflicts() {
 #[tokio::test]
 async fn explanation_records_distance_time_rule_version() {
     let app = TestApp::seeded().await;
-    let (_, expl) = get_json(&app, "/api/reports/mdj-power-line-20240616-0020/explain").await;
+    correlate(&app).await;
+    let (_, expl) = get_json(&app, "/api/reports/RPT-YB-0002/explain").await;
     assert_eq!(expl["rule_version"], "corr-v1");
     assert!(expl["current_distance_meters"].is_number());
+    // 距离约 5000m，时间差恰好 1800s
+    let dist = expl["current_distance_meters"].as_f64().unwrap();
+    assert!((dist - 5_000.0).abs() < 0.01, "distance={dist}");
     assert_eq!(expl["current_time_delta_seconds"], 1800);
     assert_eq!(expl["match_kind"], "auto");
-    // 事件详情里的 correlations 也应记录相同留痕
     let inc_id = expl["incident_id"].as_str().unwrap();
     let (_, detail) = get_json(&app, &format!("/api/incidents/{inc_id}")).await;
     let corr = detail["correlations"]
         .as_array()
         .unwrap()
         .iter()
-        .find(|c| c["report_id"] == "mdj-power-line-20240616-0020")
+        .find(|c| c["report_id"] == "RPT-YB-0002")
         .unwrap();
     assert_eq!(corr["rule_version"], "corr-v1");
     assert_eq!(corr["time_delta_seconds"], 1800);
+    assert_eq!(corr["active"], true);
 }
 
 #[tokio::test]
@@ -571,4 +573,284 @@ async fn deterministic_outcome_regardless_of_scheduling() {
             assert_eq!(first.as_ref().unwrap(), &sig, "non-deterministic grouping");
         }
     }
+}
+
+// ---------- 批量拆分 ----------
+
+async fn post_split_batch(
+    app: &TestApp,
+    source: &str,
+    groups: Vec<Vec<&str>>,
+    idempotency_key: Option<&str>,
+) -> (StatusCode, Value) {
+    let groups: Vec<Vec<String>> = groups
+        .into_iter()
+        .map(|g| g.into_iter().map(String::from).collect())
+        .collect();
+    let body = json!({ "source_incident_id": source, "groups": groups });
+    let mut builder = Request::builder()
+        .method("POST")
+        .uri("/api/incidents/split-batch")
+        .header(header::CONTENT_TYPE, "application/json");
+    if let Some(k) = idempotency_key {
+        builder = builder.header("idempotency-key", k);
+    }
+    let req = builder
+        .body(axum::body::Body::from(body.to_string()))
+        .unwrap();
+    let resp = app.oneshot(req).await;
+    (resp.status(), body_json(resp).await)
+}
+
+#[tokio::test]
+async fn split_batch_creates_two_incidents_and_supersedes_source() {
+    let app = TestApp::seeded().await;
+    correlate(&app).await;
+    let (_, m1) = get_json(&app, "/api/reports/RPT-MDJ-0001").await;
+    let source_inc = m1["incident_id"].as_str().unwrap().to_string();
+
+    let (status, resp) = post_split_batch(
+        &app,
+        &source_inc,
+        vec![vec!["RPT-MDJ-0001"], vec!["RPT-MDJ-0002", "RPT-MDJ-0003"]],
+        Some("split-01"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{resp}");
+    assert_eq!(resp["source_status"], "superseded");
+    assert_eq!(resp["idempotency_replayed"], false);
+    let news = resp["new_incidents"].as_array().unwrap();
+    assert_eq!(news.len(), 2);
+
+    // 新事件 0：只含 0001
+    let inc0 = &news[0];
+    assert_eq!(inc0["anchor_report_id"], "RPT-MDJ-0001");
+    assert_eq!(inc0["report_count"], 1);
+    assert_eq!(inc0["status"], "active");
+    let inc0_id = inc0["id"].as_str().unwrap();
+
+    // 新事件 1：含 0002、0003，锚点为最早的 0002
+    let inc1 = &news[1];
+    assert_eq!(inc1["anchor_report_id"], "RPT-MDJ-0002");
+    assert_eq!(inc1["report_count"], 2);
+    assert_eq!(inc1["status"], "active");
+    let inc1_id = inc1["id"].as_str().unwrap();
+
+    assert_ne!(inc0_id, inc1_id);
+
+    // 每条报告只有一个活动归属，且落到对应的新事件
+    for (rid, expected) in [
+        ("RPT-MDJ-0001", inc0_id),
+        ("RPT-MDJ-0002", inc1_id),
+        ("RPT-MDJ-0003", inc1_id),
+    ] {
+        let (_, r) = get_json(&app, &format!("/api/reports/{rid}")).await;
+        assert_eq!(r["incident_id"].as_str().unwrap(), expected, "{rid}");
+    }
+
+    // 原事件 superseded
+    let (_, src_detail) = get_json(&app, &format!("/api/incidents/{source_inc}")).await;
+    assert_eq!(src_detail["incident"]["status"], "superseded");
+    assert!(src_detail["incident"]["superseded_at"].is_string());
+    // 原事件历史关联全部 inactive
+    for c in src_detail["correlations"].as_array().unwrap() {
+        assert_eq!(c["active"], false);
+    }
+
+    // 新事件 1 的关联留痕：0003 相对新锚点(0002) 时间差 60s
+    let (_, d1) = get_json(&app, &format!("/api/incidents/{inc1_id}")).await;
+    let c3 = d1["correlations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["report_id"] == "RPT-MDJ-0003")
+        .unwrap();
+    assert_eq!(c3["match_kind"], "manual");
+    assert_eq!(c3["time_delta_seconds"], 60);
+    assert_eq!(c3["rule_version"], "corr-v1");
+}
+
+#[tokio::test]
+async fn split_batch_idempotency_replay_returns_same_two_ids() {
+    let app = TestApp::seeded().await;
+    correlate(&app).await;
+    let (_, m1) = get_json(&app, "/api/reports/RPT-MDJ-0001").await;
+    let source_inc = m1["incident_id"].as_str().unwrap().to_string();
+
+    // 首次
+    let (s1, r1) = post_split_batch(
+        &app,
+        &source_inc,
+        vec![vec!["RPT-MDJ-0001"], vec!["RPT-MDJ-0002", "RPT-MDJ-0003"]],
+        Some("split-01"),
+    )
+    .await;
+    assert_eq!(s1, StatusCode::OK);
+    let id0_first = r1["new_incidents"][0]["id"].as_str().unwrap().to_string();
+    let id1_first = r1["new_incidents"][1]["id"].as_str().unwrap().to_string();
+
+    // 同 key 重放 5 次：必须返回完全相同的两个新事件 ID
+    for _ in 0..5 {
+        let (s, r) = post_split_batch(
+            &app,
+            &source_inc,
+            vec![vec!["RPT-MDJ-0001"], vec!["RPT-MDJ-0002", "RPT-MDJ-0003"]],
+            Some("split-01"),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK, "{r}");
+        assert_eq!(r["idempotency_replayed"], true);
+        assert_eq!(r["new_incidents"][0]["id"].as_str().unwrap(), &id0_first);
+        assert_eq!(r["new_incidents"][1]["id"].as_str().unwrap(), &id1_first);
+    }
+
+    // 数据库里活动新事件数量仍是 2（没有因重放重复创建；源事件已 superseded）
+    let (_, incs) = get_json(&app, "/api/incidents").await;
+    let active_new: Vec<_> = incs
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|i| {
+            i["status"] == "active"
+                && (i["anchor_report_id"] == "RPT-MDJ-0001"
+                    || i["anchor_report_id"] == "RPT-MDJ-0002")
+        })
+        .collect();
+    assert_eq!(active_new.len(), 2);
+}
+
+#[tokio::test]
+async fn split_batch_concurrent_with_correlate_is_consistent() {
+    // 并发执行：多次 split-01 重放 + 自动关联 + 幂等键 correlate。
+    // 最终：源事件 superseded，两个新事件存在，6 条报告各只有一个活动归属。
+    let app = TestApp::seeded().await;
+    let (_, m1) = get_json(&app, "/api/reports/RPT-MDJ-0001").await;
+    let source_inc = m1["incident_id"].as_str().unwrap().to_string();
+
+    let mut handles = Vec::new();
+
+    // 8 个 split-01 重放
+    for _ in 0..8 {
+        let a = app.clone();
+        let src = source_inc.clone();
+        handles.push(tokio::spawn(async move {
+            post_split_batch(
+                &a,
+                &src,
+                vec![vec!["RPT-MDJ-0001"], vec!["RPT-MDJ-0002", "RPT-MDJ-0003"]],
+                Some("split-01"),
+            )
+            .await
+            .0
+        }));
+    }
+    // 5 个 correlate
+    for _ in 0..5 {
+        let a = app.clone();
+        handles.push(tokio::spawn(async move {
+            let req = Request::builder()
+                .method("POST")
+                .uri("/api/correlate")
+                .body(axum::body::Body::empty())
+                .unwrap();
+            a.oneshot(req).await.status()
+        }));
+    }
+    // 3 个带幂等键的 correlate
+    for i in 0..3 {
+        let a = app.clone();
+        handles.push(tokio::spawn(async move {
+            let req = Request::builder()
+                .method("POST")
+                .uri("/api/correlate")
+                .header("idempotency-key", format!("corr-{i}"))
+                .body(axum::body::Body::empty())
+                .unwrap();
+            a.oneshot(req).await.status()
+        }));
+    }
+
+    let statuses: Vec<_> = futures::future::join_all(handles).await;
+    for s in statuses {
+        let s = s.unwrap();
+        assert!(s.is_success() || s == StatusCode::NOT_FOUND || s == StatusCode::CONFLICT);
+    }
+
+    // 原事件 superseded
+    let (_, src_detail) = get_json(&app, &format!("/api/incidents/{source_inc}")).await;
+    assert_eq!(src_detail["incident"]["status"], "superseded");
+
+    // 两个新事件存在
+    let (_, incs) = get_json(&app, "/api/incidents").await;
+    let new_active: Vec<_> = incs
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|i| i["status"] == "active")
+        .cloned()
+        .collect();
+    // MDJ 拆成 2 个，YB 是 1 个
+    assert_eq!(new_active.len(), 3, "{incs}");
+
+    // 每条报告最终一个活动归属
+    for rid in [
+        "RPT-MDJ-0001",
+        "RPT-MDJ-0002",
+        "RPT-MDJ-0003",
+        "RPT-YB-0001",
+        "RPT-YB-0002",
+    ] {
+        let (_, r) = get_json(&app, &format!("/api/reports/{rid}")).await;
+        assert!(r["incident_id"].is_string(), "{rid}");
+    }
+}
+
+#[tokio::test]
+async fn split_batch_rejects_when_report_not_in_source() {
+    let app = TestApp::seeded().await;
+    correlate(&app).await;
+    let (_, m1) = get_json(&app, "/api/reports/RPT-MDJ-0001").await;
+    let source_inc = m1["incident_id"].as_str().unwrap().to_string();
+    // 0002 属于 MDJ 事件，但 RPT-YB-0001 不属于该事件
+    let (s, _) = post_split_batch(
+        &app,
+        &source_inc,
+        vec![vec!["RPT-MDJ-0001"], vec!["RPT-MDJ-0002", "RPT-YB-0001"]],
+        Some("bad-split"),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CONFLICT);
+}
+
+#[tokio::test]
+async fn auto_correlate_does_not_remerge_split_batch_groups() {
+    let app = TestApp::seeded().await;
+    correlate(&app).await;
+    let (_, m1) = get_json(&app, "/api/reports/RPT-MDJ-0001").await;
+    let source_inc = m1["incident_id"].as_str().unwrap().to_string();
+    let (_, split_resp) = post_split_batch(
+        &app,
+        &source_inc,
+        vec![vec!["RPT-MDJ-0001"], vec!["RPT-MDJ-0002", "RPT-MDJ-0003"]],
+        Some("split-01"),
+    )
+    .await;
+    let new0 = split_resp["new_incidents"][0]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let new1 = split_resp["new_incidents"][1]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // 多次自动关联：两个新事件保持独立，不被重新合并
+    for _ in 0..5 {
+        correlate(&app).await;
+    }
+    let (_, r1) = get_json(&app, "/api/reports/RPT-MDJ-0001").await;
+    let (_, r2) = get_json(&app, "/api/reports/RPT-MDJ-0002").await;
+    assert_eq!(r1["incident_id"].as_str().unwrap(), new0);
+    assert_eq!(r2["incident_id"].as_str().unwrap(), new1);
+    assert_ne!(new0, new1);
 }

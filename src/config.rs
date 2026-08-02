@@ -17,10 +17,7 @@ fn env_or(key: &str, default: &str) -> String {
 impl Config {
     pub fn from_env() -> AppResult<Self> {
         let listen_addr = env_or("CIC_LISTEN_ADDR", "0.0.0.0:3000");
-        let database_url = env_or(
-            "CIC_DATABASE_URL",
-            "sqlite://data/convection.db?mode=rwc",
-        );
+        let database_url = env_or("CIC_DATABASE_URL", "sqlite://data/convection.db?mode=rwc");
         let window_seconds: i64 = env_or("CIC_WINDOW_SECONDS", "1800")
             .parse()
             .map_err(|_| DomainError::Internal("CIC_WINDOW_SECONDS must be integer".into()))?;

@@ -1,7 +1,7 @@
 //! WGS84 地理计算：Haversine 距离（米），经度在前。
 //! 规则版本 corr-v1，地球平均半径 6_371_000 m。
 
-use crate::domain::error::{DomainError, AppResult};
+use crate::domain::error::{AppResult, DomainError};
 
 pub const EARTH_RADIUS_M: f64 = 6_371_000.0;
 /// 距离阈值比较的容差，用于吸收浮点误差，同时不影响 ±1 米的压测。

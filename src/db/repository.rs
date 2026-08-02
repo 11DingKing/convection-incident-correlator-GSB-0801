@@ -86,7 +86,8 @@ impl Repository {
     pub async fn get_incident(&self, id: &str) -> AppResult<Incident> {
         let row = sqlx::query(
             r"
-            SELECT id, anchor_report_id, created_at FROM incidents WHERE id = ?
+            SELECT id, anchor_report_id, created_at, status, superseded_at
+            FROM incidents WHERE id = ?
             ",
         )
         .bind(id)
@@ -97,6 +98,11 @@ impl Repository {
             id: row.try_get("id")?,
             anchor_report_id: row.try_get("anchor_report_id")?,
             created_at: parse_dt(row.try_get("created_at")?)?,
+            status: crate::domain::models::IncidentStatus::from_db(row.try_get("status")?)?,
+            superseded_at: row
+                .try_get::<Option<&str>, _>("superseded_at")?
+                .map(parse_dt)
+                .transpose()?,
         })
     }
 
@@ -104,6 +110,7 @@ impl Repository {
         &self,
         incident_id: &str,
     ) -> AppResult<Vec<(Correlation, Report)>> {
+        // active 事件只看活动关联；superseded 事件展示其被作废前的历史关联。
         let rows = sqlx::query(
             r"
             SELECT c.id AS c_id, c.incident_id, c.report_id, c.distance_meters,
@@ -113,10 +120,15 @@ impl Repository {
                    r.occurred_at, r.received_at
             FROM correlations c
             JOIN reports r ON r.id = c.report_id
-            WHERE c.incident_id = ? AND c.active = 1
+            WHERE c.incident_id = ?
+              AND c.active = CASE
+                WHEN (SELECT status FROM incidents WHERE id = ?) = 'active' THEN 1
+                ELSE 0
+              END
             ORDER BY r.occurred_at ASC, r.id ASC
             ",
         )
+        .bind(incident_id)
         .bind(incident_id)
         .fetch_all(&self.pool)
         .await?;
@@ -149,18 +161,27 @@ impl Repository {
         Ok(out)
     }
 
-    pub async fn list_incidents(&self) -> AppResult<Vec<Incident>> {
-        let rows = sqlx::query(
-            r"SELECT id, anchor_report_id, created_at FROM incidents ORDER BY created_at ASC",
-        )
-        .fetch_all(&self.pool)
-        .await?;
+    /// 列出事件。`active_only=true` 时只返回未被拆分作废的事件（供自动关联候选使用）。
+    pub async fn list_incidents_filtered(&self, active_only: bool) -> AppResult<Vec<Incident>> {
+        let sql = if active_only {
+            r"SELECT id, anchor_report_id, created_at, status, superseded_at
+               FROM incidents WHERE status = 'active' ORDER BY created_at ASC"
+        } else {
+            r"SELECT id, anchor_report_id, created_at, status, superseded_at
+               FROM incidents ORDER BY created_at ASC"
+        };
+        let rows = sqlx::query(sql).fetch_all(&self.pool).await?;
         rows.iter()
             .map(|row| {
                 Ok(Incident {
                     id: row.try_get("id")?,
                     anchor_report_id: row.try_get("anchor_report_id")?,
                     created_at: parse_dt(row.try_get("created_at")?)?,
+                    status: crate::domain::models::IncidentStatus::from_db(row.try_get("status")?)?,
+                    superseded_at: row
+                        .try_get::<Option<&str>, _>("superseded_at")?
+                        .map(parse_dt)
+                        .transpose()?,
                 })
             })
             .collect()
@@ -383,7 +404,7 @@ pub async fn create_incident_with_anchor(
     let incident_id = Uuid::new_v4().to_string();
     let mut tx = pool.begin().await?;
 
-    sqlx::query("INSERT INTO incidents (id, anchor_report_id, created_at) VALUES (?, ?, ?)")
+    sqlx::query("INSERT INTO incidents (id, anchor_report_id, created_at, status) VALUES (?, ?, ?, 'active')")
         .bind(&incident_id)
         .bind(&report.id)
         .bind(to_rfc3339(now))
@@ -412,6 +433,8 @@ pub async fn create_incident_with_anchor(
         id: incident_id,
         anchor_report_id: report.id.clone(),
         created_at: now,
+        status: crate::domain::models::IncidentStatus::Active,
+        superseded_at: None,
     };
     let correlation = Correlation {
         id: corr_id,
@@ -474,7 +497,7 @@ pub async fn split_report(
     .await?;
 
     let new_incident_id = Uuid::new_v4().to_string();
-    sqlx::query("INSERT INTO incidents (id, anchor_report_id, created_at) VALUES (?, ?, ?)")
+    sqlx::query("INSERT INTO incidents (id, anchor_report_id, created_at, status) VALUES (?, ?, ?, 'active')")
         .bind(&new_incident_id)
         .bind(report_id)
         .bind(to_rfc3339(now))
@@ -502,6 +525,8 @@ pub async fn split_report(
         id: new_incident_id,
         anchor_report_id: report_id.to_owned(),
         created_at: now,
+        status: crate::domain::models::IncidentStatus::Active,
+        superseded_at: None,
     })
 }
 
@@ -529,4 +554,257 @@ pub async fn manual_attach(
         now,
     )
     .await
+}
+
+/// 批量拆分结果：原事件被置为 superseded，产生若干新事件。
+pub struct BatchSplitOutcome {
+    pub source_incident_id: String,
+    pub new_incidents: Vec<Incident>,
+}
+
+/// 在单个事务里把一个活动事件拆成多个新事件：
+/// - 校验 source 事件存在且为 active；
+/// - 校验每个目标组的报告当前都归属 source 事件；
+/// - source 事件置 superseded，其所有活动关联作废；
+/// - 每个组以组内最早报告为锚点创建新事件，其余报告以 manual 留痕并入；
+/// - 对每个被拆出的 (source, report) 写入 split_lock，阻止自动重并；
+/// - 若提供幂等键，在同一事务里原子写入完整响应 JSON（含新事件 ID）。
+///
+/// 返回的 Incident 列表顺序与 groups 顺序一致。
+pub async fn batch_split(
+    pool: &SqlitePool,
+    source_incident_id: &str,
+    groups: &[Vec<String>],
+    rule_version: &str,
+    now: DateTime<Utc>,
+    idempotency_key: Option<&str>,
+    idempotency_hash: Option<&str>,
+) -> AppResult<BatchSplitOutcome> {
+    let mut tx = pool.begin().await?;
+
+    // 校验 source
+    let source: Option<(String, String)> =
+        sqlx::query_as("SELECT id, status FROM incidents WHERE id = ?")
+            .bind(source_incident_id)
+            .fetch_optional(&mut *tx)
+            .await?;
+    let (source_id, source_status) =
+        source.ok_or_else(|| DomainError::IncidentNotFound(source_incident_id.to_owned()))?;
+    if source_status != "active" {
+        return Err(DomainError::IncidentNotFound(format!(
+            "source incident {source_incident_id} is not active (status={source_status})"
+        )));
+    }
+
+    // 收集所有组成员并校验当前归属
+    let mut all_group_reports: Vec<(usize, String)> = Vec::new();
+    for (idx, g) in groups.iter().enumerate() {
+        if g.is_empty() {
+            return Err(DomainError::MissingField(format!("group[{idx}] is empty")));
+        }
+        for rid in g {
+            all_group_reports.push((idx, rid.clone()));
+        }
+    }
+    if all_group_reports.is_empty() {
+        return Err(DomainError::MissingField("groups".into()));
+    }
+
+    // 查询当前活动归属并校验
+    let mut current_assignments: std::collections::HashMap<String, String> =
+        std::collections::HashMap::new();
+    for (_, rid) in &all_group_reports {
+        let inc_id: Option<String> = sqlx::query_scalar(
+            "SELECT incident_id FROM correlations WHERE report_id = ? AND active = 1",
+        )
+        .bind(rid)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let inc_id = inc_id.ok_or_else(|| {
+            DomainError::ReportNotFound(format!("report {rid} has no active assignment"))
+        })?;
+        if inc_id != source_id {
+            return Err(DomainError::ReportAlreadyAssigned(format!(
+                "report {rid} is assigned to {inc_id}, not source {source_id}"
+            )));
+        }
+        current_assignments.insert(rid.clone(), inc_id);
+    }
+    let _ = current_assignments;
+
+    // 拉取所有相关报告
+    let placeholders = std::iter::repeat("?")
+        .take(all_group_reports.len())
+        .collect::<Vec<_>>()
+        .join(",");
+    let sql = format!(
+        "SELECT id, source, category, description, lng, lat, occurred_at, received_at \
+         FROM reports WHERE id IN ({placeholders})"
+    );
+    let mut q = sqlx::query(&sql);
+    for (_, rid) in &all_group_reports {
+        q = q.bind(rid);
+    }
+    let rows = q.fetch_all(&mut *tx).await?;
+    let mut report_map: std::collections::HashMap<String, Report> =
+        std::collections::HashMap::new();
+    for row in &rows {
+        let r = Report {
+            id: row.try_get("id")?,
+            source: row.try_get("source")?,
+            category: row.try_get("category")?,
+            description: row.try_get("description")?,
+            lng: row.try_get("lng")?,
+            lat: row.try_get("lat")?,
+            occurred_at: parse_dt(row.try_get("occurred_at")?)?,
+            received_at: parse_dt(row.try_get("received_at")?)?,
+        };
+        report_map.insert(r.id.clone(), r);
+    }
+
+    // source 事件作废
+    sqlx::query("UPDATE incidents SET status = 'superseded', superseded_at = ? WHERE id = ?")
+        .bind(to_rfc3339(now))
+        .bind(&source_id)
+        .execute(&mut *tx)
+        .await?;
+
+    // source 的所有活动关联作废（不只是这些报告，保留历史）
+    sqlx::query(
+        "UPDATE correlations SET active = 0, superseded_at = ? WHERE incident_id = ? AND active = 1",
+    )
+    .bind(to_rfc3339(now))
+    .bind(&source_id)
+    .execute(&mut *tx)
+    .await?;
+
+    // 为每个组创建新事件
+    let mut new_incidents: Vec<Incident> = Vec::with_capacity(groups.len());
+    for group in groups {
+        // 组内按 occurred_at, id 排序，选锚点
+        let mut sorted_reports: Vec<&Report> = group
+            .iter()
+            .map(|rid| {
+                report_map
+                    .get(rid)
+                    .ok_or_else(|| DomainError::ReportNotFound(rid.clone()))
+            })
+            .collect::<AppResult<Vec<_>>>()?;
+        sorted_reports.sort_by(|a, b| {
+            a.occurred_at
+                .cmp(&b.occurred_at)
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        let anchor = sorted_reports[0];
+
+        let new_id = Uuid::new_v4().to_string();
+        sqlx::query(
+            "INSERT INTO incidents (id, anchor_report_id, created_at, status) VALUES (?, ?, ?, 'active')",
+        )
+        .bind(&new_id)
+        .bind(&anchor.id)
+        .bind(to_rfc3339(now))
+        .execute(&mut *tx)
+        .await?;
+
+        // 锚点关联
+        sqlx::query(
+            "INSERT INTO correlations \
+                (incident_id, report_id, distance_meters, time_delta_seconds, \
+                 rule_version, match_kind, active, created_at) \
+             VALUES (?, ?, 0.0, 0, ?, 'anchor', 1, ?)",
+        )
+        .bind(&new_id)
+        .bind(&anchor.id)
+        .bind(rule_version)
+        .bind(to_rfc3339(now))
+        .execute(&mut *tx)
+        .await?;
+
+        // 其余报告以 manual 并入，留痕实际距离/时间差（相对新锚点）
+        for r in sorted_reports.iter().skip(1) {
+            let dist = crate::domain::geo::haversine_m(anchor.point()?, r.point()?);
+            let delta = (r.occurred_at - anchor.occurred_at).num_seconds().abs();
+            sqlx::query(
+                "INSERT INTO correlations \
+                    (incident_id, report_id, distance_meters, time_delta_seconds, \
+                     rule_version, match_kind, active, created_at) \
+                 VALUES (?, ?, ?, ?, ?, 'manual', 1, ?)",
+            )
+            .bind(&new_id)
+            .bind(&r.id)
+            .bind(dist)
+            .bind(delta)
+            .bind(rule_version)
+            .bind(to_rfc3339(now))
+            .execute(&mut *tx)
+            .await?;
+        }
+
+        // 对每个组成员写 split_lock，阻止自动重并回 source
+        for rid in group {
+            sqlx::query(
+                "INSERT OR IGNORE INTO split_locks (incident_id, report_id, created_at) \
+                 VALUES (?, ?, ?)",
+            )
+            .bind(&source_id)
+            .bind(rid)
+            .bind(to_rfc3339(now))
+            .execute(&mut *tx)
+            .await?;
+        }
+
+        new_incidents.push(Incident {
+            id: new_id,
+            anchor_report_id: anchor.id.clone(),
+            created_at: now,
+            status: crate::domain::models::IncidentStatus::Active,
+            superseded_at: None,
+        });
+    }
+
+    // 原子写入幂等记录（在同一事务内，body 已含新事件 ID）
+    if let (Some(key), Some(hash)) = (idempotency_key, idempotency_hash) {
+        let new_views: Vec<serde_json::Value> = new_incidents
+            .iter()
+            .map(|inc| {
+                serde_json::json!({
+                    "id": inc.id,
+                    "anchor_report_id": inc.anchor_report_id,
+                    "created_at": to_rfc3339(inc.created_at),
+                    "status": "active",
+                    "superseded_at": null,
+                    "report_count": groups.iter()
+                        .find(|g| g.contains(&inc.anchor_report_id))
+                        .map_or(0, |g| g.len()),
+                })
+            })
+            .collect();
+        let body_obj = serde_json::json!({
+            "source_incident_id": source_id,
+            "source_status": "superseded",
+            "new_incidents": new_views,
+            "idempotency_replayed": false,
+        });
+        let body =
+            serde_json::to_string(&body_obj).map_err(|e| DomainError::Internal(e.to_string()))?;
+        sqlx::query(
+            "INSERT OR IGNORE INTO idempotency_keys \
+                (idempotency_key, request_hash, response_status, response_body, created_at) \
+             VALUES (?, ?, 200, ?, ?)",
+        )
+        .bind(key)
+        .bind(hash)
+        .bind(&body)
+        .bind(to_rfc3339(now))
+        .execute(&mut *tx)
+        .await?;
+    }
+
+    tx.commit().await?;
+
+    Ok(BatchSplitOutcome {
+        source_incident_id: source_id,
+        new_incidents,
+    })
 }

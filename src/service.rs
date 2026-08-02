@@ -60,11 +60,13 @@ pub struct ReportView {
     pub incident_id: Option<String>,
 }
 
-#[derive(Debug, Serialize, ToSchema)]
+#[derive(Debug, Deserialize, Serialize, ToSchema)]
 pub struct IncidentView {
     pub id: String,
     pub anchor_report_id: String,
     pub created_at: String,
+    pub status: String,
+    pub superseded_at: Option<String>,
     pub report_count: usize,
 }
 
@@ -76,6 +78,7 @@ pub struct CorrelationView {
     pub time_delta_seconds: i64,
     pub rule_version: String,
     pub match_kind: String,
+    pub active: bool,
     pub created_at: String,
 }
 
@@ -145,6 +148,22 @@ pub struct ExplanationResponse {
 pub struct SplitRequest {
     pub incident_id: String,
     pub report_id: String,
+}
+
+/// 批量拆分请求：把 `source_incident_id` 拆成若干新事件，每个 `groups[i]`
+/// 是新事件包含的报告 ID 列表（组内最早报告自动成为锚点）。
+#[derive(Debug, Deserialize, Serialize, ToSchema)]
+pub struct SplitBatchRequest {
+    pub source_incident_id: String,
+    pub groups: Vec<Vec<String>>,
+}
+
+#[derive(Debug, Deserialize, Serialize, ToSchema)]
+pub struct SplitBatchResponse {
+    pub source_incident_id: String,
+    pub source_status: String,
+    pub new_incidents: Vec<IncidentView>,
+    pub idempotency_replayed: bool,
 }
 
 #[derive(Debug, Deserialize, Serialize, ToSchema)]
@@ -219,10 +238,7 @@ impl AppState {
 
     // ---------- 候选关联（只读，不写库） ----------
 
-    pub async fn candidates_for_report(
-        &self,
-        report_id: &str,
-    ) -> AppResult<CandidateResponse> {
+    pub async fn candidates_for_report(&self, report_id: &str) -> AppResult<CandidateResponse> {
         let report = self.repo.get_report(report_id).await?;
         let (cands, selected) = self.compute_candidates(&report).await?;
         Ok(CandidateResponse {
@@ -239,16 +255,13 @@ impl AppState {
         &self,
         report: &Report,
     ) -> AppResult<(Vec<Candidate>, Option<String>)> {
-        let incidents = self.repo.list_incidents().await?;
+        let incidents = self.repo.list_incidents_filtered(true).await?;
         let mut out = Vec::with_capacity(incidents.len());
 
         for inc in &incidents {
             let anchor = self.repo.get_report(&inc.anchor_report_id).await?;
             let decision = self.rule.evaluate(&anchor, report)?;
-            let locked = self
-                .repo
-                .has_split_lock(&inc.id, &report.id)
-                .await?;
+            let locked = self.repo.has_split_lock(&inc.id, &report.id).await?;
 
             let mut reasons = Vec::new();
             if !decision.distance_ok {
@@ -294,7 +307,10 @@ impl AppState {
                 .then_with(|| a.incident_id.cmp(&b.incident_id))
         });
 
-        let selected = out.iter().find(|c| c.matched).map(|c| c.incident_id.clone());
+        let selected = out
+            .iter()
+            .find(|c| c.matched)
+            .map(|c| c.incident_id.clone());
         Ok((out, selected))
     }
 
@@ -321,9 +337,9 @@ impl AppState {
 
         let mut results: Vec<CorrelationResult> = Vec::new();
 
-        // 每次重新拉取事件列表（循环中可能新建）
+        // 每次重新拉取活动事件列表（循环中可能新建；superseded 事件不作为候选）
         for report in &unassigned {
-            let incidents = self.repo.list_incidents().await?;
+            let incidents = self.repo.list_incidents_filtered(true).await?;
             let mut matched: Option<(Incident, MatchDecision)> = None;
 
             // 候选按确定性顺序评估，携带锚点时间用于平局判定
@@ -331,10 +347,7 @@ impl AppState {
             for inc in &incidents {
                 let anchor = self.repo.get_report(&inc.anchor_report_id).await?;
                 let decision = self.rule.evaluate(&anchor, report)?;
-                let locked = self
-                    .repo
-                    .has_split_lock(&inc.id, &report.id)
-                    .await?;
+                let locked = self.repo.has_split_lock(&inc.id, &report.id).await?;
                 let ok = decision.matched && !locked;
                 evaluated.push((inc.clone(), anchor, decision, ok));
             }
@@ -376,13 +389,9 @@ impl AppState {
                 });
             } else {
                 // 无匹配：自成事件
-                let (inc, corr) = create_incident_with_anchor(
-                    self.repo.pool(),
-                    report,
-                    &self.rule.version,
-                    now,
-                )
-                .await?;
+                let (inc, corr) =
+                    create_incident_with_anchor(self.repo.pool(), report, &self.rule.version, now)
+                        .await?;
                 results.push(CorrelationResult {
                     report_id: report.id.clone(),
                     incident_id: inc.id,
@@ -405,7 +414,7 @@ impl AppState {
     // ---------- 事件详情 ----------
 
     pub async fn list_incidents(&self) -> AppResult<Vec<IncidentView>> {
-        let incidents = self.repo.list_incidents().await?;
+        let incidents = self.repo.list_incidents_filtered(false).await?;
         let mut out = Vec::with_capacity(incidents.len());
         for inc in incidents {
             let members = self.repo.list_incident_reports(&inc.id).await?;
@@ -413,6 +422,8 @@ impl AppState {
                 id: inc.id,
                 anchor_report_id: inc.anchor_report_id,
                 created_at: to_rfc3339(inc.created_at),
+                status: inc.status.as_str().to_owned(),
+                superseded_at: inc.superseded_at.map(to_rfc3339),
                 report_count: members.len(),
             });
         }
@@ -442,9 +453,11 @@ impl AppState {
 
         Ok(IncidentDetail {
             incident: IncidentView {
-                id: inc.id,
+                id: inc.id.clone(),
                 anchor_report_id: inc.anchor_report_id,
                 created_at: to_rfc3339(inc.created_at),
+                status: inc.status.as_str().to_owned(),
+                superseded_at: inc.superseded_at.map(to_rfc3339),
                 report_count: members.len(),
             },
             reports,
@@ -539,11 +552,61 @@ impl AppState {
 
     // ---------- 人工拆分/合并 ----------
 
-    pub async fn split(
+    /// 批量拆分。持关联互斥锁，保证与自动关联、并发拆分互斥；
+    /// 同幂等键重放直接返回首次结果（含两个新事件 ID）。
+    pub async fn split_batch(
         &self,
-        req: &SplitRequest,
+        req: &SplitBatchRequest,
+        idempotency_key: Option<&str>,
+        idempotency_hash: &str,
         now: DateTime<Utc>,
-    ) -> AppResult<IncidentView> {
+    ) -> AppResult<SplitBatchResponse> {
+        let _guard = self.correlation_lock.lock().await;
+
+        // 锁内再检查一次幂等（双重检查）
+        if let Some(key) = idempotency_key {
+            if let Some((stored_hash, _status, body)) = self.repo.get_idempotency(key).await? {
+                if stored_hash == idempotency_hash {
+                    return parse_split_batch_response(&body, true);
+                }
+                return Err(DomainError::IdempotencyConflict);
+            }
+        }
+
+        let outcome = crate::db::repository::batch_split(
+            self.repo.pool(),
+            &req.source_incident_id,
+            &req.groups,
+            &self.rule.version,
+            now,
+            idempotency_key,
+            Some(idempotency_hash),
+        )
+        .await?;
+
+        // 构建响应视图
+        let mut new_views = Vec::with_capacity(outcome.new_incidents.len());
+        for inc in &outcome.new_incidents {
+            let members = self.repo.list_incident_reports(&inc.id).await?;
+            new_views.push(IncidentView {
+                id: inc.id.clone(),
+                anchor_report_id: inc.anchor_report_id.clone(),
+                created_at: to_rfc3339(inc.created_at),
+                status: "active".to_owned(),
+                superseded_at: None,
+                report_count: members.len(),
+            });
+        }
+
+        Ok(SplitBatchResponse {
+            source_incident_id: outcome.source_incident_id,
+            source_status: "superseded".to_owned(),
+            new_incidents: new_views,
+            idempotency_replayed: false,
+        })
+    }
+
+    pub async fn split(&self, req: &SplitRequest, now: DateTime<Utc>) -> AppResult<IncidentView> {
         // 校验报告与事件存在
         let _report = self.repo.get_report(&req.report_id).await?;
         let _inc = self.repo.get_incident(&req.incident_id).await?;
@@ -556,14 +619,13 @@ impl AppState {
             now,
         )
         .await?;
-        let members = self
-            .repo
-            .list_incident_reports(&new_inc.id)
-            .await?;
+        let members = self.repo.list_incident_reports(&new_inc.id).await?;
         Ok(IncidentView {
             id: new_inc.id,
             anchor_report_id: new_inc.anchor_report_id,
             created_at: to_rfc3339(new_inc.created_at),
+            status: "active".to_owned(),
+            superseded_at: None,
             report_count: members.len(),
         })
     }
@@ -602,10 +664,7 @@ impl AppState {
 
     // ---------- 辅助 ----------
 
-    pub async fn correlation_history(
-        &self,
-        report_id: &str,
-    ) -> AppResult<Vec<CorrelationView>> {
+    pub async fn correlation_history(&self, report_id: &str) -> AppResult<Vec<CorrelationView>> {
         let hist = self.repo.correlation_history(report_id).await?;
         Ok(hist.iter().map(to_corr_view).collect())
     }
@@ -619,6 +678,7 @@ fn to_corr_view(c: &Correlation) -> CorrelationView {
         time_delta_seconds: c.time_delta_seconds,
         rule_version: c.rule_version.clone(),
         match_kind: c.match_kind.as_str().to_owned(),
+        active: c.active,
         created_at: to_rfc3339(c.created_at),
     }
 }
@@ -627,4 +687,11 @@ fn occurred_then_id(a: &Report, b: &Report) -> Ordering {
     a.occurred_at
         .cmp(&b.occurred_at)
         .then_with(|| a.id.cmp(&b.id))
+}
+
+fn parse_split_batch_response(body: &str, replayed: bool) -> AppResult<SplitBatchResponse> {
+    let mut resp: SplitBatchResponse = serde_json::from_str(body)
+        .map_err(|e| DomainError::Internal(format!("corrupt idempotency payload: {e}")))?;
+    resp.idempotency_replayed = replayed;
+    Ok(resp)
 }

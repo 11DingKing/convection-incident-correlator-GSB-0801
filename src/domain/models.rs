@@ -1,7 +1,7 @@
 //! 领域模型与关联规则（corr-v1）。
 
 use crate::domain::error::{AppResult, DomainError};
-use crate::domain::geo::{LatLng, haversine_m, within_distance};
+use crate::domain::geo::{haversine_m, within_distance, LatLng};
 use chrono::{DateTime, SecondsFormat, Utc};
 use serde::{Deserialize, Serialize};
 
@@ -24,11 +24,40 @@ impl Report {
     }
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum IncidentStatus {
+    Active,
+    Superseded,
+}
+
+impl IncidentStatus {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Active => "active",
+            Self::Superseded => "superseded",
+        }
+    }
+
+    pub fn from_db(s: &str) -> AppResult<Self> {
+        match s {
+            "active" => Ok(Self::Active),
+            "superseded" => Ok(Self::Superseded),
+            other => Err(DomainError::Internal(format!(
+                "unknown incident status: {other}"
+            ))),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct Incident {
     pub id: String,
     pub anchor_report_id: String,
     pub created_at: DateTime<Utc>,
+    pub status: IncidentStatus,
+    pub superseded_at: Option<DateTime<Utc>>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -96,15 +125,13 @@ impl Rule {
     }
 
     /// 判断 candidate 相对于 anchor 是否可关联，并返回（距离米, 时间差秒，取非负绝对值）。
-    pub fn evaluate(
-        &self,
-        anchor: &Report,
-        candidate: &Report,
-    ) -> AppResult<MatchDecision> {
+    pub fn evaluate(&self, anchor: &Report, candidate: &Report) -> AppResult<MatchDecision> {
         let a = anchor.point()?;
         let b = candidate.point()?;
         let distance = haversine_m(a, b);
-        let time_delta = (candidate.occurred_at - anchor.occurred_at).num_seconds().abs();
+        let time_delta = (candidate.occurred_at - anchor.occurred_at)
+            .num_seconds()
+            .abs();
 
         let dist_ok = within_distance(distance, self.distance_meters);
         let time_ok = time_delta <= self.window_seconds;

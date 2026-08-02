@@ -4,6 +4,7 @@ use crate::api::handlers::{self, CreatedReport};
 use crate::service::{
     AutoCorrelateResponse, Candidate, CandidateResponse, CorrelationResult, CorrelationView,
     ExplanationResponse, ExplanationStep, IncidentDetail, IncidentView, ReportView,
+    SplitBatchRequest, SplitBatchResponse,
 };
 use axum::response::Json;
 use utoipa::OpenApi;
@@ -26,6 +27,7 @@ use utoipa::OpenApi;
         handlers::get_incident,
         handlers::run_correlate,
         handlers::post_split,
+        handlers::post_split_batch,
         handlers::post_merge,
     ),
     components(schemas(
@@ -40,6 +42,8 @@ use utoipa::OpenApi;
         CorrelationView,
         ExplanationResponse,
         ExplanationStep,
+        SplitBatchRequest,
+        SplitBatchResponse,
     ))
 )]
 pub struct ApiDoc;
