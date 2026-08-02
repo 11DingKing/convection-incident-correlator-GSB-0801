@@ -11,6 +11,7 @@ CREATE TABLE rules (
 -- Incoming reports from fire, power, hotline and other sources.
 CREATE TABLE reports (
     id              TEXT PRIMARY KEY,
+    code            TEXT UNIQUE,
     source          TEXT NOT NULL,
     incident_time   TEXT NOT NULL,          -- RFC 3339, normalized to UTC
     longitude       REAL NOT NULL,          -- WGS84, longitude first

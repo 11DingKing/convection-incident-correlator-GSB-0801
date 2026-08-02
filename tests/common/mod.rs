@@ -67,6 +67,7 @@ pub fn make_report_input(
     report_type: &str,
 ) -> convection_incident_correlator::domain::NewReport {
     convection_incident_correlator::domain::NewReport {
+        code: None,
         source: source.to_string(),
         incident_time: time.to_string(),
         longitude: lng,
@@ -91,10 +92,23 @@ pub async fn post_json(
     uri: &str,
     body: serde_json::Value,
 ) -> (StatusCode, serde_json::Value) {
-    let req = Request::builder()
+    post_json_with_headers(app, uri, body, &[]).await
+}
+
+pub async fn post_json_with_headers(
+    app: &Router,
+    uri: &str,
+    body: serde_json::Value,
+    headers: &[(&str, &str)],
+) -> (StatusCode, serde_json::Value) {
+    let mut builder = Request::builder()
         .method(Method::POST)
         .uri(uri)
-        .header("content-type", "application/json")
+        .header("content-type", "application/json");
+    for (k, v) in headers {
+        builder = builder.header(*k, *v);
+    }
+    let req = builder
         .body(Body::from(body.to_string()))
         .expect("build request");
 

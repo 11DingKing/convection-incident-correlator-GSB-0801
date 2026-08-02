@@ -64,6 +64,18 @@ pub struct SplitResult {
     pub decision: DecisionSummary,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct SplitIncidentGroup {
+    pub reports: Vec<Uuid>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct SplitIncidentResult {
+    pub original_incident_id: Uuid,
+    pub new_incident_ids: Vec<Uuid>,
+    pub action: String,
+}
+
 /// In-memory representation of an incident while auto-correlation is running.
 /// As reports are linked, they are appended to the relevant bucket so later
 /// reports in the same run can correlate against them.
@@ -635,6 +647,192 @@ impl CorrelationService {
             new_incident_id,
             action: "split".to_string(),
             decision: DecisionSummary::from(decision.clone()),
+        };
+
+        if let Some(key) = idempotency_key {
+            let body = serde_json::to_string(&result).unwrap_or_else(|_| "{}".to_string());
+            db::insert_idempotency_record(&mut tx, key, request_fingerprint, 200, &body).await?;
+        }
+
+        tx.commit().await?;
+        Ok(result)
+    }
+
+    /// Split an entire incident into two or more new incidents. Every active
+    /// report in the original incident must be assigned to exactly one group;
+    /// no report is left without an ownership. The original incident is set to
+    /// `superseded`. This operation is idempotent: repeating the same command
+    /// with the same idempotency key returns the original new incident IDs.
+    pub async fn split_incident(
+        &self,
+        incident_id: Uuid,
+        groups: Vec<Vec<Uuid>>,
+        idempotency_key: Option<&str>,
+        request_fingerprint: &str,
+    ) -> AppResult<SplitIncidentResult> {
+        let _guard = self.write_lock.lock().await;
+
+        if let Some(key) = idempotency_key {
+            if let Some(existing) = db::get_idempotency_record(&self.pool, key).await? {
+                return replay_or_conflict(&existing, request_fingerprint);
+            }
+        }
+
+        let mut tx = self.pool.begin().await?;
+
+        if let Some(key) = idempotency_key {
+            if let Some(existing) = db::get_idempotency_record_tx(&mut tx, key).await? {
+                return replay_or_conflict(&existing, request_fingerprint);
+            }
+        }
+
+        // Validate the incident exists and is active.
+        let incident_row = db::get_incident_tx(&mut tx, incident_id)
+            .await?
+            .ok_or_else(|| {
+                AppError::new(
+                    ErrorCode::IncidentNotFound,
+                    format!("incident {incident_id} not found"),
+                )
+            })?;
+        let incident = db::models::row_to_incident(&incident_row)
+            .ok_or_else(|| AppError::internal("stored incident could not be parsed"))?;
+        if incident.status != crate::domain::IncidentStatus::Active {
+            return Err(AppError::new(
+                ErrorCode::NotLinked,
+                format!(
+                    "incident {incident_id} is not active (status: {})",
+                    incident.status.as_str()
+                ),
+            ));
+        }
+
+        // Validate at least two groups.
+        if groups.len() < 2 {
+            return Err(AppError::new(
+                ErrorCode::ValidationError,
+                "split requires at least two groups",
+            ));
+        }
+
+        // Load all currently active linkages for this incident.
+        let active_linkages = db::list_linkages_for_incident_tx(&mut tx, incident_id).await?;
+        let active_report_ids: std::collections::HashSet<Uuid> = active_linkages
+            .iter()
+            .filter(|l| l.active == 1)
+            .filter_map(|l| Uuid::parse_str(&l.report_id).ok())
+            .collect();
+
+        if active_report_ids.is_empty() {
+            return Err(AppError::new(
+                ErrorCode::NotLinked,
+                format!("incident {incident_id} has no active reports to split"),
+            ));
+        }
+
+        // Validate every group is non-empty.
+        for (i, group) in groups.iter().enumerate() {
+            if group.is_empty() {
+                return Err(AppError::new(
+                    ErrorCode::ValidationError,
+                    format!("group {i} must not be empty"),
+                ));
+            }
+        }
+
+        // Validate groups cover exactly the active reports, with no duplicates
+        // and no reports outside the incident.
+        let mut assigned = std::collections::HashSet::new();
+        for group in &groups {
+            for rid in group {
+                if !active_report_ids.contains(rid) {
+                    return Err(AppError::new(
+                        ErrorCode::NotLinked,
+                        format!("report {rid} is not actively linked to incident {incident_id}"),
+                    ));
+                }
+                if !assigned.insert(*rid) {
+                    return Err(AppError::new(
+                        ErrorCode::ValidationError,
+                        format!("report {rid} appears in multiple groups"),
+                    ));
+                }
+            }
+        }
+        if assigned.len() != active_report_ids.len() {
+            return Err(AppError::new(
+                ErrorCode::ValidationError,
+                "groups must cover all active reports in the incident",
+            ));
+        }
+
+        let rule_row = db::get_active_rule_tx(&mut tx).await?;
+        let rule = match rule_row {
+            Some(r) => db::models::row_to_rule(&r),
+            None => {
+                return Err(AppError::new(
+                    ErrorCode::InternalError,
+                    "no active correlation rule configured",
+                ))
+            }
+        };
+
+        // Deactivate all linkages for the original incident.
+        let deactivated =
+            db::deactivate_all_linkages_for_incident(&mut tx, incident_id, "incident_split")
+                .await?;
+        if deactivated == 0 {
+            return Err(AppError::new(
+                ErrorCode::NotLinked,
+                "no active linkages found to split",
+            ));
+        }
+
+        // Create new incidents and link reports.
+        let mut new_incident_ids = Vec::with_capacity(groups.len());
+        for group in &groups {
+            let new_id = Uuid::new_v4();
+            db::create_incident(&mut tx, new_id).await?;
+            for rid in group {
+                let linkage_id = Uuid::new_v4();
+                db::link_report(&mut tx, linkage_id, new_id, *rid, "manual", idempotency_key)
+                    .await?;
+            }
+            new_incident_ids.push(new_id);
+        }
+
+        // Supersede the original incident.
+        db::set_incident_status(&mut tx, incident_id, "superseded").await?;
+
+        // Record a decision for each report.
+        for (group_idx, group) in groups.iter().enumerate() {
+            let new_inc_id = new_incident_ids[group_idx];
+            for rid in group {
+                let decision = CorrelationDecision {
+                    id: Uuid::new_v4(),
+                    report_id: *rid,
+                    incident_id: Some(new_inc_id),
+                    reference_report_id: None,
+                    action: DecisionAction::IncidentSplit,
+                    distance_m: None,
+                    time_diff_seconds: None,
+                    rule_version: Some(rule.version.clone()),
+                    reasoning: format!(
+                        "Incident {incident_id} split into {} new incidents; report {rid} assigned to new incident {new_inc_id} (group {}).",
+                        new_incident_ids.len(),
+                        group_idx + 1
+                    ),
+                    idempotency_key: idempotency_key.map(|s| s.to_string()),
+                    created_at: Utc::now(),
+                };
+                db::insert_decision(&mut tx, &decision).await?;
+            }
+        }
+
+        let result = SplitIncidentResult {
+            original_incident_id: incident_id,
+            new_incident_ids,
+            action: "split".to_string(),
         };
 
         if let Some(key) = idempotency_key {

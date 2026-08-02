@@ -5,6 +5,7 @@ use uuid::Uuid;
 #[derive(Debug, Clone, sqlx::FromRow)]
 pub struct ReportRow {
     pub id: String,
+    pub code: Option<String>,
     pub source: String,
     pub incident_time: String,
     pub longitude: f64,
@@ -95,6 +96,7 @@ pub fn row_to_report(row: &ReportRow) -> Option<crate::domain::Report> {
     };
     Some(crate::domain::Report {
         id,
+        code: row.code.clone(),
         source: row.source.clone(),
         incident_time,
         coords,

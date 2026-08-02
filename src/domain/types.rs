@@ -58,6 +58,7 @@ pub enum DecisionAction {
     AutoLinked,
     ManualLinked,
     ManualSplit,
+    IncidentSplit,
     RejectedTime,
     RejectedDistance,
     BlockedSplit,
@@ -71,6 +72,7 @@ impl DecisionAction {
             DecisionAction::AutoLinked => "auto_linked",
             DecisionAction::ManualLinked => "manual_linked",
             DecisionAction::ManualSplit => "manual_split",
+            DecisionAction::IncidentSplit => "incident_split",
             DecisionAction::RejectedTime => "rejected_time",
             DecisionAction::RejectedDistance => "rejected_distance",
             DecisionAction::BlockedSplit => "blocked_split",
@@ -84,6 +86,7 @@ impl DecisionAction {
             "auto_linked" => Some(DecisionAction::AutoLinked),
             "manual_linked" => Some(DecisionAction::ManualLinked),
             "manual_split" => Some(DecisionAction::ManualSplit),
+            "incident_split" => Some(DecisionAction::IncidentSplit),
             "rejected_time" => Some(DecisionAction::RejectedTime),
             "rejected_distance" => Some(DecisionAction::RejectedDistance),
             "blocked_split" => Some(DecisionAction::BlockedSplit),
@@ -105,6 +108,8 @@ impl std::str::FromStr for DecisionAction {
 /// Incoming report data before it has been persisted and assigned an ID.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct NewReport {
+    #[serde(default)]
+    pub code: Option<String>,
     pub source: String,
     pub incident_time: String,
     pub longitude: f64,
@@ -132,10 +137,16 @@ impl NewReport {
                 return Err(DomainError::EmptyIdempotencyKey);
             }
         }
+        if let Some(ref code) = self.code {
+            if code.trim().is_empty() {
+                return Err(DomainError::EmptySource);
+            }
+        }
         let coords = Coordinates::new(self.longitude, self.latitude)?;
         let ts = parse_rfc3339(&self.incident_time)?;
         Ok(Report {
             id: Uuid::new_v4(),
+            code: self.code,
             source: self.source,
             incident_time: ts,
             coords,
@@ -152,6 +163,7 @@ impl NewReport {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Report {
     pub id: Uuid,
+    pub code: Option<String>,
     pub source: String,
     pub incident_time: DateTime<Utc>,
     pub coords: Coordinates,
@@ -167,6 +179,7 @@ impl Report {
     pub fn to_response(&self) -> ReportResponse {
         ReportResponse {
             id: self.id,
+            code: self.code.clone(),
             source: self.source.clone(),
             incident_time: format_rfc3339_utc(self.incident_time),
             longitude: self.coords.longitude,
@@ -182,6 +195,7 @@ impl Report {
 #[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct ReportResponse {
     pub id: Uuid,
+    pub code: Option<String>,
     pub source: String,
     pub incident_time: String,
     pub longitude: f64,
@@ -198,6 +212,7 @@ pub enum IncidentStatus {
     Active,
     Split,
     Merged,
+    Superseded,
 }
 
 impl IncidentStatus {
@@ -206,6 +221,7 @@ impl IncidentStatus {
             IncidentStatus::Active => "active",
             IncidentStatus::Split => "split",
             IncidentStatus::Merged => "merged",
+            IncidentStatus::Superseded => "superseded",
         }
     }
 
@@ -214,6 +230,7 @@ impl IncidentStatus {
             "active" => Some(IncidentStatus::Active),
             "split" => Some(IncidentStatus::Split),
             "merged" => Some(IncidentStatus::Merged),
+            "superseded" => Some(IncidentStatus::Superseded),
             _ => None,
         }
     }

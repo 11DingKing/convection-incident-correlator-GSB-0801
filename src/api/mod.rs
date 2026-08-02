@@ -31,6 +31,10 @@ pub fn router(state: AppState) -> Router {
         )
         .route("/incidents/:id/link", post(incidents::link_report))
         .route("/incidents/:id/split", post(incidents::split_report))
+        .route(
+            "/incidents/:id/split-incident",
+            post(incidents::split_incident),
+        )
         .route("/correlation/run", post(correlation::run_correlation))
         .with_state(state);
 

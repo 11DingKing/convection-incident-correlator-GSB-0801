@@ -5,7 +5,7 @@ use serde::Deserialize;
 use uuid::Uuid;
 
 use crate::error::{AppError, AppResult, ErrorCode};
-use crate::services::correlation::{LinkResult, SplitResult};
+use crate::services::correlation::{LinkResult, SplitIncidentResult, SplitResult};
 use crate::services::incident::{IncidentDetail, IncidentExplanation, IncidentSummary};
 use crate::state::AppState;
 
@@ -19,6 +19,14 @@ pub struct LinkRequest {
 #[derive(Debug, Deserialize, utoipa::ToSchema)]
 pub struct SplitRequest {
     pub report_id: Uuid,
+}
+
+#[derive(Debug, Deserialize, utoipa::ToSchema)]
+pub struct SplitIncidentRequest {
+    /// Each inner array is a group of report IDs that will form one new
+    /// incident. All active reports in the original incident must appear in
+    /// exactly one group. At least two groups are required.
+    pub groups: Vec<Vec<Uuid>>,
 }
 
 /// List all incidents.
@@ -125,6 +133,43 @@ pub async fn split_report(
     let result = state
         .correlation
         .manual_split(req.report_id, id, key.as_deref(), &fp)
+        .await?;
+    Ok(Json(result))
+}
+
+/// Split an entire incident into two or more new incidents. The original
+/// incident becomes `superseded`; every report is reassigned to exactly one
+/// new incident. Use the `Idempotency-Key` header to safely retry.
+#[utoipa::path(
+    post,
+    path = "/api/incidents/{id}/split-incident",
+    params(("id" = Uuid, Path, description = "Incident ID")),
+    request_body = SplitIncidentRequest,
+    responses(
+        (status = 200, description = "Incident split", body = SplitIncidentResult),
+        (status = 404, description = "Incident not found"),
+        (status = 409, description = "Validation error or idempotency conflict"),
+    )
+)]
+pub async fn split_incident(
+    State(state): State<AppState>,
+    Path(id): Path<Uuid>,
+    headers: HeaderMap,
+    Json(req): Json<SplitIncidentRequest>,
+) -> AppResult<Json<SplitIncidentResult>> {
+    if id == Uuid::nil() {
+        return Err(AppError::new(
+            ErrorCode::ValidationError,
+            "incident id must not be nil",
+        ));
+    }
+    let key = extract_idempotency_key(&headers);
+    // Deterministic fingerprint from the canonical group ordering.
+    let canonical = serde_json::to_string(&req.groups).unwrap_or_default();
+    let fp = fingerprint(&format!("split-incident:{}:{}", id, canonical));
+    let result = state
+        .correlation
+        .split_incident(id, req.groups, key.as_deref(), &fp)
         .await?;
     Ok(Json(result))
 }

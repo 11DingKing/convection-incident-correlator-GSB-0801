@@ -166,6 +166,7 @@ mod tests {
     fn make_report(id: u128, time_offset_seconds: i64, coords: Coordinates) -> Report {
         Report {
             id: Uuid::from_u128(id),
+            code: None,
             source: "test".into(),
             incident_time: Utc::now() + Duration::seconds(time_offset_seconds),
             coords,

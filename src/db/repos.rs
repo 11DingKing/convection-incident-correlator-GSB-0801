@@ -15,11 +15,12 @@ pub async fn insert_report(tx: &mut Tx, report: &Report) -> Result<(), sqlx::Err
     let raw = report.raw_payload.as_ref().map(|v| v.to_string());
     sqlx::query(
         r#"INSERT INTO reports
-           (id, source, incident_time, longitude, latitude, report_type,
+           (id, code, source, incident_time, longitude, latitude, report_type,
             description, raw_payload, idempotency_key, created_at)
-           VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)"#,
+           VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)"#,
     )
     .bind(report.id.to_string())
+    .bind(&report.code)
     .bind(&report.source)
     .bind(format_rfc3339_utc(report.incident_time))
     .bind(report.coords.longitude)
@@ -44,6 +45,16 @@ pub async fn get_report(pool: &SqlitePool, id: Uuid) -> Result<Option<ReportRow>
 pub async fn get_report_tx(tx: &mut Tx, id: Uuid) -> Result<Option<ReportRow>, sqlx::Error> {
     sqlx::query_as::<_, ReportRow>("SELECT * FROM reports WHERE id = ?1")
         .bind(id.to_string())
+        .fetch_optional(&mut **tx)
+        .await
+}
+
+pub async fn get_report_by_code_tx(
+    tx: &mut Tx,
+    code: &str,
+) -> Result<Option<ReportRow>, sqlx::Error> {
+    sqlx::query_as::<_, ReportRow>("SELECT * FROM reports WHERE code = ?1")
+        .bind(code)
         .fetch_optional(&mut **tx)
         .await
 }
@@ -108,6 +119,17 @@ pub async fn create_incident(tx: &mut Tx, id: Uuid) -> Result<(), sqlx::Error> {
 pub async fn touch_incident(tx: &mut Tx, id: Uuid) -> Result<(), sqlx::Error> {
     let now = format_rfc3339_utc(Utc::now());
     sqlx::query("UPDATE incidents SET updated_at = ?1 WHERE id = ?2")
+        .bind(now)
+        .bind(id.to_string())
+        .execute(&mut **tx)
+        .await?;
+    Ok(())
+}
+
+pub async fn set_incident_status(tx: &mut Tx, id: Uuid, status: &str) -> Result<(), sqlx::Error> {
+    let now = format_rfc3339_utc(Utc::now());
+    sqlx::query("UPDATE incidents SET status = ?1, updated_at = ?2 WHERE id = ?3")
+        .bind(status)
         .bind(now)
         .bind(id.to_string())
         .execute(&mut **tx)
@@ -235,6 +257,18 @@ pub async fn list_linkages_for_incident(
     .await
 }
 
+pub async fn list_linkages_for_incident_tx(
+    tx: &mut Tx,
+    incident_id: Uuid,
+) -> Result<Vec<IncidentReportRow>, sqlx::Error> {
+    sqlx::query_as::<_, IncidentReportRow>(
+        "SELECT * FROM incident_reports WHERE incident_id = ?1 ORDER BY assigned_at ASC, id ASC",
+    )
+    .bind(incident_id.to_string())
+    .fetch_all(&mut **tx)
+    .await
+}
+
 /// Deactivate the active linkage for a report (manual split). Returns the
 /// number of rows updated (0 or 1).
 pub async fn deactivate_linkage(
@@ -251,6 +285,27 @@ pub async fn deactivate_linkage(
     .bind(now)
     .bind(reason)
     .bind(report_id.to_string())
+    .execute(&mut **tx)
+    .await?;
+    Ok(res.rows_affected())
+}
+
+/// Deactivate all active linkages for an incident (used when the incident is
+/// superseded by a split). Returns the number of rows updated.
+pub async fn deactivate_all_linkages_for_incident(
+    tx: &mut Tx,
+    incident_id: Uuid,
+    reason: &str,
+) -> Result<u64, sqlx::Error> {
+    let now = format_rfc3339_utc(Utc::now());
+    let res = sqlx::query(
+        r#"UPDATE incident_reports
+           SET active = 0, unassigned_at = ?1, unassign_reason = ?2
+           WHERE incident_id = ?3 AND active = 1"#,
+    )
+    .bind(now)
+    .bind(reason)
+    .bind(incident_id.to_string())
     .execute(&mut **tx)
     .await?;
     Ok(res.rows_affected())

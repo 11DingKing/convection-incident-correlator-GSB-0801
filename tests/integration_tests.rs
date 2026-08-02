@@ -29,20 +29,24 @@ async fn ingest(
 async fn cross_midnight_seed_data_correlates_correctly() {
     let state = setup_seeded_state().await;
 
-    // The seed migration inserts four reports:
-    //   1 Mudanjiang 23:50 tree_fall
-    //   2 Mudanjiang 00:20 line_fault  (exactly 30 min after #1)
-    //   3 Mudanjiang 00:21 hail        (1 min after #2, 31 min after #1)
-    //   4 Yanbian   00:05 roof_damage  (15 min after #1 but ~188 km away)
+    // The seed migration inserts five reports:
+    //   RPT-MDJ-0001 Mudanjiang 23:50 tree_fall
+    //   RPT-MDJ-0002 Mudanjiang 00:20 line_fault  (exactly 30 min after #1)
+    //   RPT-MDJ-0003 Mudanjiang 00:21 hail        (1 min after #2, 31 min after #1)
+    //   RPT-YB-0001  Yanbian   00:05 roof_damage  (far from Mudanjiang)
+    //   RPT-YB-0002  Yanbian   00:35 line_fault   (exactly 30 min & 5 km from YB-0001)
     let report = state
         .correlation
         .run_auto()
         .await
         .expect("auto-correlation");
 
-    // Three Mudanjiang reports end up in one incident; Yanbian gets its own.
-    assert_eq!(report.processed, 4);
-    assert_eq!(report.linked, 2, "line fault and hail link to tree fall");
+    // Three Mudanjiang reports in one incident; two Yanbian reports in another.
+    assert_eq!(report.processed, 5);
+    assert_eq!(
+        report.linked, 3,
+        "MDJ line fault, MDJ hail, YB line fault link"
+    );
     assert_eq!(report.created_incidents, 2, "Mudanjiang + Yanbian");
 
     // The line fault is exactly 30 minutes after the tree fall; the boundary
@@ -62,6 +66,23 @@ async fn cross_midnight_seed_data_correlates_correctly() {
         .find(|d| d.action == "auto_linked" && d.time_diff_seconds == Some(60))
         .expect("hail linked 60s after line fault");
     assert!(hail_decision.distance_m.unwrap() < 5000.0);
+
+    // YB-0002 links to YB-0001 at exactly 5000 m (inclusive boundary).
+    let yb_decision = report
+        .decisions
+        .iter()
+        .find(|d| {
+            d.action == "auto_linked"
+                && d.reference_report_id
+                    == Some(Uuid::parse_str("00000000-0000-0000-0000-000000000004").unwrap())
+        })
+        .expect("YB-0002 linked to YB-0001");
+    assert_eq!(yb_decision.time_diff_seconds, Some(1800));
+    let yb_distance = yb_decision.distance_m.unwrap();
+    assert!(
+        (yb_distance - 5000.0).abs() < 0.01,
+        "YB-0002 distance must be ~5000m, got {yb_distance}"
+    );
 
     // Every decision records the rule version and evidence.
     for d in &report.decisions {
@@ -715,4 +736,302 @@ async fn explanation_chain_records_distance_time_and_rule() {
     assert!(auto["time_diff_seconds"].is_i64());
     assert_eq!(auto["rule_version"], "1.0.0");
     assert!(auto["reasoning"].as_str().unwrap().contains("rule 1.0.0"));
+}
+
+// ---------------------------------------------------------------------------
+// Split-incident: one incident becomes two new active incidents, the original
+// is superseded, and no report is left without an ownership.
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn split_incident_creates_two_active_incidents_and_supersedes_original() {
+    let state = setup_seeded_state().await;
+    state.correlation.run_auto().await.unwrap();
+
+    // Find the Mudanjiang incident (contains RPT-MDJ-0001..003).
+    let incidents = state.incidents.list().await.unwrap();
+    let mdj_incident = incidents
+        .iter()
+        .find(|i| i.report_count == 3)
+        .expect("Mudanjiang incident with 3 reports");
+    let incident_id = mdj_incident.id;
+
+    let r1 = Uuid::parse_str("00000000-0000-0000-0000-000000000001").unwrap();
+    let r2 = Uuid::parse_str("00000000-0000-0000-0000-000000000002").unwrap();
+    let r3 = Uuid::parse_str("00000000-0000-0000-0000-000000000003").unwrap();
+
+    let result = state
+        .correlation
+        .split_incident(
+            incident_id,
+            vec![vec![r1], vec![r2, r3]],
+            Some("split-01"),
+            "fp-split-01",
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(result.new_incident_ids.len(), 2);
+    assert_eq!(result.original_incident_id, incident_id);
+
+    // Original incident must be superseded.
+    let original = state.incidents.get(incident_id).await.unwrap();
+    assert_eq!(original.status, "superseded");
+    assert_eq!(
+        original.reports.len(),
+        0,
+        "superseded incident has no active reports"
+    );
+
+    // First new incident has exactly RPT-MDJ-0001.
+    let inc1 = state
+        .incidents
+        .get(result.new_incident_ids[0])
+        .await
+        .unwrap();
+    assert_eq!(inc1.status, "active");
+    assert_eq!(inc1.reports.len(), 1);
+    assert_eq!(inc1.reports[0].code.as_deref(), Some("RPT-MDJ-0001"));
+
+    // Second new incident has RPT-MDJ-0002 and RPT-MDJ-0003.
+    let inc2 = state
+        .incidents
+        .get(result.new_incident_ids[1])
+        .await
+        .unwrap();
+    assert_eq!(inc2.status, "active");
+    assert_eq!(inc2.reports.len(), 2);
+    let codes: Vec<&str> = inc2
+        .reports
+        .iter()
+        .filter_map(|r| r.code.as_deref())
+        .collect();
+    assert!(codes.contains(&"RPT-MDJ-0002"));
+    assert!(codes.contains(&"RPT-MDJ-0003"));
+
+    // Invariant: every report has exactly one active ownership.
+    for rid in [r1, r2, r3] {
+        let count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM incident_reports WHERE report_id = ?1 AND active = 1",
+        )
+        .bind(rid.to_string())
+        .fetch_one(&state.pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            count, 1,
+            "report {rid} must have exactly one active ownership"
+        );
+    }
+}
+
+#[tokio::test]
+async fn split_incident_replay_returns_same_new_incident_ids() {
+    let state = setup_seeded_state().await;
+    state.correlation.run_auto().await.unwrap();
+
+    let incidents = state.incidents.list().await.unwrap();
+    let mdj_incident = incidents.iter().find(|i| i.report_count == 3).unwrap();
+    let incident_id = mdj_incident.id;
+
+    let r1 = Uuid::parse_str("00000000-0000-0000-0000-000000000001").unwrap();
+    let r2 = Uuid::parse_str("00000000-0000-0000-0000-000000000002").unwrap();
+    let r3 = Uuid::parse_str("00000000-0000-0000-0000-000000000003").unwrap();
+
+    let groups = vec![vec![r1], vec![r2, r3]];
+    let fp = "fp-split-01";
+
+    let first = state
+        .correlation
+        .split_incident(incident_id, groups.clone(), Some("split-01"), fp)
+        .await
+        .unwrap();
+
+    // Replay with the same idempotency key and same fingerprint.
+    let second = state
+        .correlation
+        .split_incident(incident_id, groups.clone(), Some("split-01"), fp)
+        .await
+        .unwrap();
+
+    // Must return the exact same two new incident IDs.
+    assert_eq!(first.new_incident_ids, second.new_incident_ids);
+    assert_eq!(first.original_incident_id, second.original_incident_id);
+
+    // Still only two new incidents, no extra rows created.
+    let active_incidents: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM incidents WHERE status = 'active'")
+            .fetch_one(&state.pool)
+            .await
+            .unwrap();
+    assert_eq!(active_incidents, 3, "YB incident + two MDJ split incidents");
+
+    // Same key with different fingerprint -> conflict.
+    let err = state
+        .correlation
+        .split_incident(incident_id, groups, Some("split-01"), "different-fp")
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, ErrorCode::IdempotencyConflict);
+}
+
+#[tokio::test]
+async fn split_incident_concurrent_with_autocorrelation() {
+    let state = setup_seeded_state().await;
+    state.correlation.run_auto().await.unwrap();
+
+    let incidents = state.incidents.list().await.unwrap();
+    let mdj_incident = incidents.iter().find(|i| i.report_count == 3).unwrap();
+    let incident_id = mdj_incident.id;
+
+    let r1 = Uuid::parse_str("00000000-0000-0000-0000-000000000001").unwrap();
+    let r2 = Uuid::parse_str("00000000-0000-0000-0000-000000000002").unwrap();
+    let r3 = Uuid::parse_str("00000000-0000-0000-0000-000000000003").unwrap();
+
+    let state2 = state.clone();
+    let split_task = tokio::spawn(async move {
+        state2
+            .correlation
+            .split_incident(
+                incident_id,
+                vec![vec![r1], vec![r2, r3]],
+                Some("split-concurrent"),
+                "fp",
+            )
+            .await
+    });
+    let state3 = state.clone();
+    let auto_task = tokio::spawn(async move { state3.correlation.run_auto().await });
+
+    let split_result = split_task.await.unwrap();
+    let auto_result = auto_task.await.unwrap();
+
+    assert!(
+        split_result.is_ok(),
+        "split should succeed: {split_result:?}"
+    );
+    assert!(auto_result.is_ok(), "auto should succeed: {auto_result:?}");
+
+    // Every report still has exactly one active ownership.
+    for rid in [r1, r2, r3] {
+        let count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM incident_reports WHERE report_id = ?1 AND active = 1",
+        )
+        .bind(rid.to_string())
+        .fetch_one(&state.pool)
+        .await
+        .unwrap();
+        assert_eq!(count, 1);
+    }
+
+    // Original is superseded; two new active incidents exist.
+    let original = state.incidents.get(incident_id).await.unwrap();
+    assert_eq!(original.status, "superseded");
+}
+
+#[tokio::test]
+async fn split_incident_rejects_incomplete_groups() {
+    let state = setup_seeded_state().await;
+    state.correlation.run_auto().await.unwrap();
+
+    let incidents = state.incidents.list().await.unwrap();
+    let mdj_incident = incidents.iter().find(|i| i.report_count == 3).unwrap();
+    let incident_id = mdj_incident.id;
+
+    let r1 = Uuid::parse_str("00000000-0000-0000-0000-000000000001").unwrap();
+
+    // Only one group -> not a split.
+    let err = state
+        .correlation
+        .split_incident(incident_id, vec![vec![r1]], None, "fp")
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, ErrorCode::ValidationError);
+
+    // Two groups but missing a report.
+    let r2 = Uuid::parse_str("00000000-0000-0000-0000-000000000002").unwrap();
+    let err = state
+        .correlation
+        .split_incident(incident_id, vec![vec![r1], vec![r2]], None, "fp")
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, ErrorCode::ValidationError);
+}
+
+#[tokio::test]
+async fn api_split_incident_with_idempotency_key() {
+    let app = setup_app().await;
+
+    // Ingest three reports and correlate.
+    for (i, t) in ["15:50", "16:20", "16:21"].iter().enumerate() {
+        post_json(
+            &app,
+            "/api/reports",
+            json!({
+                "code": format!("TST-{i}"),
+                "source": "test",
+                "incident_time": format!("2026-08-01T{t}:00Z"),
+                "longitude": 129.63,
+                "latitude": 44.58,
+                "report_type": "test"
+            }),
+        )
+        .await;
+    }
+    post_json(&app, "/api/correlation/run", json!({})).await;
+
+    let (_, incidents_body) = get_json(&app, "/api/incidents").await;
+    let incident_id = incidents_body[0]["id"].as_str().unwrap().to_string();
+
+    // Get report IDs.
+    let (_, reports_body) = get_json(&app, "/api/reports").await;
+    let report_ids: Vec<String> = reports_body
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["id"].as_str().unwrap().to_string())
+        .collect();
+
+    let groups = json!([[report_ids[0]], [report_ids[1], report_ids[2]]]);
+
+    // First call with Idempotency-Key: split-01.
+    let (status1, body1) = post_json_with_headers(
+        &app,
+        &format!("/api/incidents/{incident_id}/split-incident"),
+        json!({ "groups": groups }),
+        &[("idempotency-key", "split-01")],
+    )
+    .await;
+    assert_eq!(status1, 200);
+    let new_ids_1 = body1["new_incident_ids"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap().to_string())
+        .collect::<Vec<_>>();
+    assert_eq!(new_ids_1.len(), 2);
+
+    // Replay with the same key returns identical IDs.
+    let (status2, body2) = post_json_with_headers(
+        &app,
+        &format!("/api/incidents/{incident_id}/split-incident"),
+        json!({ "groups": groups }),
+        &[("idempotency-key", "split-01")],
+    )
+    .await;
+    assert_eq!(status2, 200);
+    let new_ids_2 = body2["new_incident_ids"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap().to_string())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        new_ids_1, new_ids_2,
+        "replay must return the same incident IDs"
+    );
+
+    // Original is superseded.
+    let (_, detail) = get_json(&app, &format!("/api/incidents/{incident_id}")).await;
+    assert_eq!(detail["status"], "superseded");
 }

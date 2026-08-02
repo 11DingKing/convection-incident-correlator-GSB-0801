@@ -10,6 +10,9 @@ use crate::state::AppState;
 
 #[derive(Debug, Deserialize, utoipa::ToSchema)]
 pub struct IngestReportRequest {
+    /// Optional human-readable report code, e.g. "RPT-MDJ-0001".
+    #[serde(default)]
+    pub code: Option<String>,
     /// Reporting source system, e.g. "mudanjiang-fire-119".
     pub source: String,
     /// RFC 3339 timestamp of the incident.
@@ -31,6 +34,7 @@ pub struct IngestReportRequest {
 impl From<IngestReportRequest> for NewReport {
     fn from(req: IngestReportRequest) -> Self {
         NewReport {
+            code: req.code,
             source: req.source,
             incident_time: req.incident_time,
             longitude: req.longitude,
