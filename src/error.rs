@@ -19,6 +19,7 @@ pub enum ErrorCode {
     CorrelationBlocked,
     NotLinked,
     IdempotencyConflict,
+    MergeBlockedBySplit,
     InternalError,
 }
 
@@ -34,6 +35,7 @@ impl ErrorCode {
             ErrorCode::CorrelationBlocked => "CORRELATION_BLOCKED",
             ErrorCode::NotLinked => "NOT_LINKED",
             ErrorCode::IdempotencyConflict => "IDEMPOTENCY_CONFLICT",
+            ErrorCode::MergeBlockedBySplit => "MERGE_BLOCKED_BY_SPLIT",
             ErrorCode::InternalError => "INTERNAL_ERROR",
         }
     }
@@ -47,7 +49,8 @@ impl ErrorCode {
             ErrorCode::ReportAlreadyOwned
             | ErrorCode::CorrelationBlocked
             | ErrorCode::NotLinked
-            | ErrorCode::IdempotencyConflict => StatusCode::CONFLICT,
+            | ErrorCode::IdempotencyConflict
+            | ErrorCode::MergeBlockedBySplit => StatusCode::CONFLICT,
             ErrorCode::InternalError => StatusCode::INTERNAL_SERVER_ERROR,
         }
     }

@@ -5,7 +5,9 @@ use serde::Deserialize;
 use uuid::Uuid;
 
 use crate::error::{AppError, AppResult, ErrorCode};
-use crate::services::correlation::{LinkResult, SplitIncidentResult, SplitResult};
+use crate::services::correlation::{
+    LinkResult, MergeIncidentsResult, SplitIncidentResult, SplitResult,
+};
 use crate::services::incident::{IncidentDetail, IncidentExplanation, IncidentSummary};
 use crate::state::AppState;
 
@@ -27,6 +29,14 @@ pub struct SplitIncidentRequest {
     /// incident. All active reports in the original incident must appear in
     /// exactly one group. At least two groups are required.
     pub groups: Vec<Vec<Uuid>>,
+}
+
+#[derive(Debug, Deserialize, utoipa::ToSchema)]
+pub struct MergeIncidentsRequest {
+    /// The first incident ID to merge.
+    pub incident_a: Uuid,
+    /// The second incident ID to merge.
+    pub incident_b: Uuid,
 }
 
 /// List all incidents.
@@ -170,6 +180,46 @@ pub async fn split_incident(
     let result = state
         .correlation
         .split_incident(id, req.groups, key.as_deref(), &fp)
+        .await?;
+    Ok(Json(result))
+}
+
+/// Merge two active incidents into a new incident. Both source incidents are
+/// superseded. If both incidents were created from the same split, the merge
+/// is rejected with `MERGE_BLOCKED_BY_SPLIT`. Use the `Idempotency-Key` header
+/// as the command ID for safe retry and out-of-order replay.
+#[utoipa::path(
+    post,
+    path = "/api/incidents/merge",
+    request_body = MergeIncidentsRequest,
+    responses(
+        (status = 200, description = "Incidents merged", body = MergeIncidentsResult),
+        (status = 404, description = "Incident not found"),
+        (status = 409, description = "Merge blocked by split protection or idempotency conflict"),
+    )
+)]
+pub async fn merge_incidents(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<MergeIncidentsRequest>,
+) -> AppResult<Json<MergeIncidentsResult>> {
+    if req.incident_a == Uuid::nil() || req.incident_b == Uuid::nil() {
+        return Err(AppError::new(
+            ErrorCode::ValidationError,
+            "incident IDs must not be nil",
+        ));
+    }
+    let key = extract_idempotency_key(&headers);
+    // Canonicalize order so that (A,B) and (B,A) are the same command.
+    let (a, b) = if req.incident_a <= req.incident_b {
+        (req.incident_a, req.incident_b)
+    } else {
+        (req.incident_b, req.incident_a)
+    };
+    let fp = fingerprint(&format!("merge:{}:{}", a, b));
+    let result = state
+        .correlation
+        .merge_incidents(a, b, key.as_deref(), &fp)
         .await?;
     Ok(Json(result))
 }

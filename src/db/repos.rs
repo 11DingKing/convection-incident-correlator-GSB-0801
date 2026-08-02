@@ -104,13 +104,22 @@ pub async fn list_unlinked_reports(tx: &mut Tx) -> Result<Vec<ReportRow>, sqlx::
 // ---------------------------------------------------------------------------
 
 pub async fn create_incident(tx: &mut Tx, id: Uuid) -> Result<(), sqlx::Error> {
+    create_incident_from_split(tx, id, None).await
+}
+
+pub async fn create_incident_from_split(
+    tx: &mut Tx,
+    id: Uuid,
+    split_from: Option<Uuid>,
+) -> Result<(), sqlx::Error> {
     let now = format_rfc3339_utc(Utc::now());
     sqlx::query(
-        r#"INSERT INTO incidents (id, status, created_at, updated_at)
-           VALUES (?1, 'active', ?2, ?2)"#,
+        r#"INSERT INTO incidents (id, status, created_at, updated_at, split_from_incident_id)
+           VALUES (?1, 'active', ?2, ?2, ?3)"#,
     )
     .bind(id.to_string())
     .bind(now)
+    .bind(split_from.map(|u| u.to_string()))
     .execute(&mut **tx)
     .await?;
     Ok(())

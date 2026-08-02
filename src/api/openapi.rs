@@ -5,8 +5,8 @@ use crate::{
     api::reports::IngestReportRequest,
     domain::ReportResponse,
     services::correlation::{
-        AutoCorrelationReport, CandidatePreview, CandidatesReport, LinkResult, SplitIncidentResult,
-        SplitResult,
+        AutoCorrelationReport, CandidatePreview, CandidatesReport, LinkResult,
+        MergeIncidentsResult, SplitIncidentResult, SplitResult,
     },
     services::incident::{ExplanationStep, IncidentDetail, IncidentExplanation, IncidentSummary},
 };
@@ -31,6 +31,7 @@ use crate::{
         crate::api::incidents::link_report,
         crate::api::incidents::split_report,
         crate::api::incidents::split_incident,
+        crate::api::incidents::merge_incidents,
     ),
     components(schemas(
         IngestReportRequest,
@@ -41,6 +42,7 @@ use crate::{
         LinkResult,
         SplitResult,
         SplitIncidentResult,
+        MergeIncidentsResult,
         IncidentSummary,
         IncidentDetail,
         IncidentExplanation,
@@ -48,6 +50,7 @@ use crate::{
         crate::api::incidents::LinkRequest,
         crate::api::incidents::SplitRequest,
         crate::api::incidents::SplitIncidentRequest,
+        crate::api::incidents::MergeIncidentsRequest,
     ))
 )]
 pub struct ApiDoc;

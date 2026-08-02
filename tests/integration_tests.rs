@@ -1035,3 +1035,336 @@ async fn api_split_incident_with_idempotency_key() {
     let (_, detail) = get_json(&app, &format!("/api/incidents/{incident_id}")).await;
     assert_eq!(detail["status"], "superseded");
 }
+
+// ---------------------------------------------------------------------------
+// Merge: merge-02 blocked by split-01 protection, merge-03 succeeds on
+// unprotected incidents. Both commands are idempotent and order-independent.
+// ---------------------------------------------------------------------------
+
+/// Helper: run auto-correlation on seeded state and return the IDs of the
+/// Mudanjiang incident and the two split-sibling incidents after split-01.
+async fn setup_split_siblings() -> (convection_incident_correlator::AppState, Uuid, Uuid, Uuid) {
+    let state = setup_seeded_state().await;
+    state.correlation.run_auto().await.unwrap();
+
+    let incidents = state.incidents.list().await.unwrap();
+    let mdj = incidents.iter().find(|i| i.report_count == 3).unwrap();
+    let mdj_id = mdj.id;
+
+    let r1 = Uuid::parse_str("00000000-0000-0000-0000-000000000001").unwrap();
+    let r2 = Uuid::parse_str("00000000-0000-0000-0000-000000000002").unwrap();
+    let r3 = Uuid::parse_str("00000000-0000-0000-0000-000000000003").unwrap();
+
+    let split = state
+        .correlation
+        .split_incident(
+            mdj_id,
+            vec![vec![r1], vec![r2, r3]],
+            Some("split-01"),
+            "fp-split-01",
+        )
+        .await
+        .unwrap();
+
+    let child_a = split.new_incident_ids[0];
+    let child_b = split.new_incident_ids[1];
+    (state, mdj_id, child_a, child_b)
+}
+
+#[tokio::test]
+async fn merge_02_blocked_by_split_sibling_protection() {
+    let (state, _mdj_id, child_a, child_b) = setup_split_siblings().await;
+
+    // merge-02 attempts to re-merge the two split siblings → must fail.
+    let err = state
+        .correlation
+        .merge_incidents(child_a, child_b, Some("merge-02"), "fp-merge-02")
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, ErrorCode::MergeBlockedBySplit);
+
+    // Both children remain active and unchanged.
+    let inc_a = state.incidents.get(child_a).await.unwrap();
+    let inc_b = state.incidents.get(child_b).await.unwrap();
+    assert_eq!(inc_a.status, "active");
+    assert_eq!(inc_b.status, "active");
+    assert_eq!(inc_a.reports.len(), 1);
+    assert_eq!(inc_b.reports.len(), 2);
+
+    // Replay merge-02 returns the same error (idempotent error replay).
+    let err2 = state
+        .correlation
+        .merge_incidents(child_a, child_b, Some("merge-02"), "fp-merge-02")
+        .await
+        .unwrap_err();
+    assert_eq!(err2.code, ErrorCode::MergeBlockedBySplit);
+
+    // Ownership invariant holds.
+    for rid in [
+        Uuid::parse_str("00000000-0000-0000-0000-000000000001").unwrap(),
+        Uuid::parse_str("00000000-0000-0000-0000-000000000002").unwrap(),
+        Uuid::parse_str("00000000-0000-0000-0000-000000000003").unwrap(),
+    ] {
+        let count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM incident_reports WHERE report_id = ?1 AND active = 1",
+        )
+        .bind(rid.to_string())
+        .fetch_one(&state.pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            count, 1,
+            "report {rid} must have exactly one active ownership"
+        );
+    }
+}
+
+#[tokio::test]
+async fn merge_03_succeeds_on_unprotected_incidents() {
+    let (state, _mdj_id, _child_a, _child_b) = setup_split_siblings().await;
+
+    // The Yanbian incident was not created by a split (split_from is NULL).
+    let incidents = state.incidents.list().await.unwrap();
+    let yb = incidents.iter().find(|i| i.report_count == 2).unwrap();
+    let yb_id = yb.id;
+
+    // Create a second unprotected incident by ingesting a far-away report.
+    let far_id = ingest(
+        &state,
+        convection_incident_correlator::domain::NewReport {
+            code: Some("RPT-FAR-0001".to_string()),
+            source: "far-source".to_string(),
+            incident_time: "2026-08-01T18:00:00Z".to_string(),
+            longitude: 0.0,
+            latitude: 0.0,
+            report_type: "test".to_string(),
+            description: String::new(),
+            raw_payload: None,
+            idempotency_key: None,
+        },
+    )
+    .await;
+    state.correlation.run_auto().await.unwrap();
+
+    // Find the far incident.
+    let far_incident: String = sqlx::query_scalar(
+        "SELECT incident_id FROM incident_reports WHERE report_id = ?1 AND active = 1",
+    )
+    .bind(far_id.to_string())
+    .fetch_one(&state.pool)
+    .await
+    .unwrap();
+    let far_incident_uuid = Uuid::parse_str(&far_incident).unwrap();
+
+    // merge-03 merges YB and FAR (neither is a split sibling of the other).
+    let result = state
+        .correlation
+        .merge_incidents(yb_id, far_incident_uuid, Some("merge-03"), "fp-merge-03")
+        .await
+        .unwrap();
+    assert_eq!(result.source_incident_ids.len(), 2);
+    assert_ne!(result.merged_incident_id, yb_id);
+    assert_ne!(result.merged_incident_id, far_incident_uuid);
+
+    // Both source incidents are superseded.
+    let src_a = state.incidents.get(yb_id).await.unwrap();
+    let src_b = state.incidents.get(far_incident_uuid).await.unwrap();
+    assert_eq!(src_a.status, "superseded");
+    assert_eq!(src_b.status, "superseded");
+
+    // The merged incident is active and contains all 3 reports.
+    let merged = state
+        .incidents
+        .get(result.merged_incident_id)
+        .await
+        .unwrap();
+    assert_eq!(merged.status, "active");
+    assert_eq!(merged.reports.len(), 3);
+
+    // Every report has exactly one active ownership.
+    for rid in merged.reports.iter().map(|r| r.id) {
+        let count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM incident_reports WHERE report_id = ?1 AND active = 1",
+        )
+        .bind(rid.to_string())
+        .fetch_one(&state.pool)
+        .await
+        .unwrap();
+        assert_eq!(count, 1);
+    }
+
+    // Replay merge-03 returns the same merged incident ID.
+    let replay = state
+        .correlation
+        .merge_incidents(yb_id, far_incident_uuid, Some("merge-03"), "fp-merge-03")
+        .await
+        .unwrap();
+    assert_eq!(replay.merged_incident_id, result.merged_incident_id);
+}
+
+#[tokio::test]
+async fn merge_out_of_order_replay_produces_same_result() {
+    let (state, _mdj_id, child_a, child_b) = setup_split_siblings().await;
+
+    // Find the YB incident (unprotected).
+    let incidents = state.incidents.list().await.unwrap();
+    let yb = incidents.iter().find(|i| i.report_count == 2).unwrap();
+    let yb_id = yb.id;
+
+    // Create another unprotected incident.
+    let far_id = ingest(
+        &state,
+        convection_incident_correlator::domain::NewReport {
+            code: Some("RPT-FAR-0002".to_string()),
+            source: "far".to_string(),
+            incident_time: "2026-08-01T19:00:00Z".to_string(),
+            longitude: 10.0,
+            latitude: 10.0,
+            report_type: "test".to_string(),
+            description: String::new(),
+            raw_payload: None,
+            idempotency_key: None,
+        },
+    )
+    .await;
+    state.correlation.run_auto().await.unwrap();
+    let far_inc: String = sqlx::query_scalar(
+        "SELECT incident_id FROM incident_reports WHERE report_id = ?1 AND active = 1",
+    )
+    .bind(far_id.to_string())
+    .fetch_one(&state.pool)
+    .await
+    .unwrap();
+    let far_uuid = Uuid::parse_str(&far_inc).unwrap();
+
+    // Submit merge-03 first (success), then merge-02 (blocked) — "out of order"
+    // compared to the logical command numbering.
+    let m3 = state
+        .correlation
+        .merge_incidents(yb_id, far_uuid, Some("merge-03"), "fp-m3")
+        .await
+        .unwrap();
+    let m2_err = state
+        .correlation
+        .merge_incidents(child_a, child_b, Some("merge-02"), "fp-m2")
+        .await
+        .unwrap_err();
+    assert_eq!(m2_err.code, ErrorCode::MergeBlockedBySplit);
+
+    // Replay in reverse order: merge-02 then merge-03 — must give same results.
+    let m2_replay = state
+        .correlation
+        .merge_incidents(child_a, child_b, Some("merge-02"), "fp-m2")
+        .await
+        .unwrap_err();
+    let m3_replay = state
+        .correlation
+        .merge_incidents(yb_id, far_uuid, Some("merge-03"), "fp-m3")
+        .await
+        .unwrap();
+
+    assert_eq!(m2_replay.code, ErrorCode::MergeBlockedBySplit);
+    assert_eq!(m3_replay.merged_incident_id, m3.merged_incident_id);
+
+    // Audit path for the merged incident records original incidents, new
+    // incident, rule version, and command ID.
+    let explanation = state
+        .incidents
+        .explain(m3.merged_incident_id)
+        .await
+        .unwrap();
+    assert!(!explanation.steps.is_empty());
+    for step in &explanation.steps {
+        assert_eq!(step.action, "incident_merged");
+        assert_eq!(step.rule_version.as_deref(), Some("1.0.0"));
+        assert!(
+            step.reasoning.contains("merge-03"),
+            "audit must record command ID: {}",
+            step.reasoning
+        );
+        assert!(
+            step.reasoning.contains(&yb_id.to_string())
+                || step.reasoning.contains(&far_uuid.to_string()),
+            "audit must reference source incidents"
+        );
+        assert!(
+            step.reasoning.contains(&m3.merged_incident_id.to_string()),
+            "audit must reference new incident"
+        );
+    }
+}
+
+#[tokio::test]
+async fn merge_api_returns_stable_block_error() {
+    let app = setup_app().await;
+
+    // Ingest and correlate 3 reports at the same location, then split.
+    for (i, t) in ["15:50", "16:00", "16:10"].iter().enumerate() {
+        post_json(
+            &app,
+            "/api/reports",
+            json!({
+                "code": format!("M-{i}"),
+                "source": "test",
+                "incident_time": format!("2026-08-01T{t}:00Z"),
+                "longitude": 129.63,
+                "latitude": 44.58,
+                "report_type": "test"
+            }),
+        )
+        .await;
+    }
+    post_json(&app, "/api/correlation/run", json!({})).await;
+
+    let (_, incidents) = get_json(&app, "/api/incidents").await;
+    let incident_id = incidents[0]["id"].as_str().unwrap().to_string();
+
+    let (_, reports) = get_json(&app, "/api/reports").await;
+    let rids: Vec<String> = reports
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["id"].as_str().unwrap().to_string())
+        .collect();
+
+    post_json_with_headers(
+        &app,
+        &format!("/api/incidents/{incident_id}/split-incident"),
+        json!({ "groups": [[rids[0]], [rids[1], rids[2]]] }),
+        &[("idempotency-key", "split-01")],
+    )
+    .await;
+
+    // Get the two child incidents.
+    let (_, after_split) = get_json(&app, "/api/incidents").await;
+    let children: Vec<String> = after_split
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|i| i["status"] == "active" && i["report_count"] == 1 || i["report_count"] == 2)
+        .map(|i| i["id"].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(children.len(), 2);
+
+    // merge-02 via API must return MERGE_BLOCKED_BY_SPLIT.
+    let (status, body) = post_json_with_headers(
+        &app,
+        "/api/incidents/merge",
+        json!({ "incident_a": children[0], "incident_b": children[1] }),
+        &[("idempotency-key", "merge-02")],
+    )
+    .await;
+    assert_eq!(status, 409);
+    assert_eq!(body["error"]["code"], "MERGE_BLOCKED_BY_SPLIT");
+
+    // Replay returns the same error.
+    let (status2, body2) = post_json_with_headers(
+        &app,
+        "/api/incidents/merge",
+        json!({ "incident_a": children[0], "incident_b": children[1] }),
+        &[("idempotency-key", "merge-02")],
+    )
+    .await;
+    assert_eq!(status2, 409);
+    assert_eq!(body2["error"]["code"], "MERGE_BLOCKED_BY_SPLIT");
+}

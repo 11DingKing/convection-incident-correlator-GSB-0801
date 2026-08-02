@@ -35,6 +35,7 @@ pub fn router(state: AppState) -> Router {
             "/incidents/:id/split-incident",
             post(incidents::split_incident),
         )
+        .route("/incidents/merge", post(incidents::merge_incidents))
         .route("/correlation/run", post(correlation::run_correlation))
         .with_state(state);
 

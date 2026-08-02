@@ -59,6 +59,7 @@ pub enum DecisionAction {
     ManualLinked,
     ManualSplit,
     IncidentSplit,
+    IncidentMerged,
     RejectedTime,
     RejectedDistance,
     BlockedSplit,
@@ -73,6 +74,7 @@ impl DecisionAction {
             DecisionAction::ManualLinked => "manual_linked",
             DecisionAction::ManualSplit => "manual_split",
             DecisionAction::IncidentSplit => "incident_split",
+            DecisionAction::IncidentMerged => "incident_merged",
             DecisionAction::RejectedTime => "rejected_time",
             DecisionAction::RejectedDistance => "rejected_distance",
             DecisionAction::BlockedSplit => "blocked_split",
@@ -87,6 +89,7 @@ impl DecisionAction {
             "manual_linked" => Some(DecisionAction::ManualLinked),
             "manual_split" => Some(DecisionAction::ManualSplit),
             "incident_split" => Some(DecisionAction::IncidentSplit),
+            "incident_merged" => Some(DecisionAction::IncidentMerged),
             "rejected_time" => Some(DecisionAction::RejectedTime),
             "rejected_distance" => Some(DecisionAction::RejectedDistance),
             "blocked_split" => Some(DecisionAction::BlockedSplit),
@@ -250,6 +253,7 @@ pub struct Incident {
     pub status: IncidentStatus,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
+    pub split_from_incident_id: Option<Uuid>,
 }
 
 /// A scored candidate incident for a given report. The ordering fields are the

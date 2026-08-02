@@ -23,6 +23,7 @@ pub struct IncidentRow {
     pub status: String,
     pub created_at: String,
     pub updated_at: String,
+    pub split_from_incident_id: Option<String>,
 }
 
 #[derive(Debug, Clone, sqlx::FromRow)]
@@ -118,11 +119,16 @@ pub fn row_to_incident(row: &IncidentRow) -> Option<crate::domain::Incident> {
     let updated_at = DateTime::parse_from_rfc3339(&row.updated_at)
         .ok()?
         .with_timezone(&Utc);
+    let split_from = row
+        .split_from_incident_id
+        .as_deref()
+        .and_then(|s| Uuid::parse_str(s).ok());
     Some(crate::domain::Incident {
         id,
         status,
         created_at,
         updated_at,
+        split_from_incident_id: split_from,
     })
 }
 
