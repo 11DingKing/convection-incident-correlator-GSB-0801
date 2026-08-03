@@ -1,0 +1,406 @@
+openapi: 3.0.3
+info:
+  title: Convection Incident Correlator
+  version: 0.1.0
+  description: >
+    Event-correlation backend for severe-convection incident reports across
+    Heilongjiang, Jilin and Inner Mongolia. Coordinates are WGS84 with longitude
+    first then latitude; distances are in meters; timestamps are RFC 3339.
+    Automatic correlation only links reports within a 30-minute time window and a
+    fixed ground-distance threshold; both bounds are inclusive (a value exactly at
+    the threshold is correlatable). Manually split reports are permanently locked
+    against automatic re-merge. Every applied correlation stores the actual
+    distance, time difference and rule version used.
+servers:
+  - url: http://127.0.0.1:8080
+paths:
+  /health:
+    get:
+      summary: Liveness probe
+      responses:
+        "200":
+          description: Service is up.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  status: { type: string, example: ok }
+                  rule_version: { type: string, example: corr-v1 }
+  /reports:
+    post:
+      summary: Ingest a report
+      description: >
+        Validates coordinates (rejecting longitude/latitude inversion) and the
+        RFC 3339 timestamp. Idempotent when `command_id` is supplied: a repeated
+        command returns the originally stored report with status 200.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/IngestReport"
+      responses:
+        "201":
+          description: Report created.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ReportView" }
+        "200":
+          description: Idempotent replay of a previously accepted command.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ReportView" }
+        "422":
+          description: Validation error.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+  /reports/{id}:
+    get:
+      summary: Fetch a report
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+      responses:
+        "200":
+          description: The report.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ReportView" }
+        "404":
+          description: Report not found.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+  /reports/{id}/candidates:
+    get:
+      summary: Candidate correlations for a report
+      description: >
+        Returns every other report annotated with the exact distance (m), time
+        difference (s), rule version, and whether the automatic rule is satisfied.
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+      responses:
+        "200":
+          description: Candidate list (closest first).
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/CandidatesResponse" }
+        "404":
+          description: Report not found.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+  /reports/{id}/explanation:
+    get:
+      summary: Explain why a report joined its incident
+      description: >
+        Returns the deterministic correlation path from the report to its incident
+        anchor, with the stored metrics for each hop. Stable regardless of task
+        scheduling order.
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+      responses:
+        "200":
+          description: Explanation path.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ExplanationResponse" }
+        "404":
+          description: Report or active incident membership not found.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+  /incidents/{id}:
+    get:
+      summary: Incident detail
+      description: The incident id is its anchor report id.
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+      responses:
+        "200":
+          description: Incident with its active member reports.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/IncidentView" }
+        "404":
+          description: Incident not found.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+  /incidents/{id}/lineage:
+    get:
+      summary: Audit lineage for an incident
+      description: >
+        Returns the incident's audit path: the incidents it descended from and the
+        incidents it was superseded into. Each record preserves the parent and child
+        incident ids, the command id, and the rule version.
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+      responses:
+        "200":
+          description: Lineage records.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/LineageResponse" }
+        "404":
+          description: Incident not found.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+  /correlate:
+    post:
+      summary: Run an automatic correlation pass
+      description: >
+        Recomputes all correlatable edges among non-locked reports and rebuilds
+        active memberships. Order-independent and idempotent (optionally via
+        `command_id`). Never re-merges manually split reports.
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                command_id: { type: string, nullable: true }
+      responses:
+        "200":
+          description: Pass applied.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/CorrelateResponse" }
+  /split:
+    post:
+      summary: Partition-split an active incident into new active incidents
+      description: >
+        Splits an active incident into two or more brand-new active incidents whose
+        report groups exactly partition the original's active members — no report may
+        be left unassigned. The original incident transitions to `superseded`. New
+        incident ids are deterministic (`<command_id>::<k>`, groups ordered by earliest
+        member). Idempotent: replaying the same `command_id` returns the first response
+        verbatim, including the same new incident ids.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/SplitRequest" }
+      responses:
+        "200":
+          description: Incident partitioned.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/SplitResponse" }
+        "404":
+          description: Incident not found.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+        "409":
+          description: Incident is not active (already superseded).
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+        "422":
+          description: Groups do not exactly partition the incident's members.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+  /merge:
+    post:
+      summary: Merge active incidents into one new active incident
+      description: >
+        Merges two or more active incidents into a single new active incident
+        (`<command_id>::merged`), superseding the sources. Rejected with a stable
+        `CONFLICT_MERGE_PROTECTED` error if any cross-incident report pair was manually
+        separated by a split, so split protection can never be undone by a merge.
+        Order-independent (the source list is de-duplicated and sorted) and idempotent:
+        replaying the same `command_id` returns the first response verbatim.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/MergeRequest" }
+      responses:
+        "200":
+          description: Incidents merged.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/MergeResponse" }
+        "404":
+          description: A source incident was not found.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+        "409":
+          description: A source incident is not active, or split protection blocks the merge.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+        "422":
+          description: Fewer than two distinct incidents supplied.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+components:
+  schemas:
+    IngestReport:
+      type: object
+      required: [source, category, longitude, latitude, observed_at]
+      properties:
+        id: { type: string, nullable: true, description: "Optional stable id; a UUID is generated if omitted." }
+        source: { type: string, example: fire_department }
+        category: { type: string, example: tree_fall }
+        longitude: { type: number, format: double, description: "WGS84 longitude (first).", example: 129.6186 }
+        latitude: { type: number, format: double, description: "WGS84 latitude (second).", example: 44.5514 }
+        observed_at: { type: string, format: date-time, example: "2026-07-31T23:50:00+08:00" }
+        command_id: { type: string, nullable: true, description: "Idempotency key." }
+    ReportView:
+      type: object
+      properties:
+        id: { type: string }
+        source: { type: string }
+        category: { type: string }
+        longitude: { type: number, format: double }
+        latitude: { type: number, format: double }
+        observed_at: { type: string, format: date-time }
+        active_incident_id: { type: string, nullable: true, description: "Id of the report's currently-active incident." }
+    Candidate:
+      type: object
+      properties:
+        report_id: { type: string }
+        source: { type: string }
+        category: { type: string }
+        distance_m: { type: number, format: double }
+        time_diff_s: { type: integer, format: int64 }
+        rule_version: { type: string }
+        correlatable: { type: boolean }
+        separated: { type: boolean, description: "A manual split recorded a must-not-auto-merge cut for this pair." }
+    CandidatesResponse:
+      type: object
+      properties:
+        report_id: { type: string }
+        rule_version: { type: string }
+        candidates:
+          type: array
+          items: { $ref: "#/components/schemas/Candidate" }
+    CorrelateResponse:
+      type: object
+      properties:
+        rule_version: { type: string }
+        active_incident_count: { type: integer }
+        applied_edges: { type: integer }
+    IncidentView:
+      type: object
+      properties:
+        incident_id: { type: string }
+        kind: { type: string, enum: [auto, manual] }
+        status: { type: string, enum: [active, superseded] }
+        anchor_report_id: { type: string }
+        rule_version: { type: string }
+        members:
+          type: array
+          items: { $ref: "#/components/schemas/ReportView" }
+    SplitRequest:
+      type: object
+      required: [incident_id, groups, command_id]
+      properties:
+        incident_id: { type: string, description: "The active incident to partition." }
+        groups:
+          type: array
+          description: "Disjoint report-id groups that together cover every active member."
+          items:
+            type: array
+            items: { type: string }
+          example: [["RPT-MDJ-0001"], ["RPT-MDJ-0002", "RPT-MDJ-0003"]]
+        command_id: { type: string, description: "Idempotency key; also seeds the new incident ids." }
+    SplitResponse:
+      type: object
+      properties:
+        parent_incident_id: { type: string }
+        parent_status: { type: string, example: superseded }
+        new_incident_ids:
+          type: array
+          items: { type: string }
+          example: ["split-01::1", "split-01::2"]
+        rule_version: { type: string }
+    MergeRequest:
+      type: object
+      required: [incident_ids, command_id]
+      properties:
+        incident_ids:
+          type: array
+          description: "Active incidents to merge (order-independent)."
+          items: { type: string }
+          example: ["auto::RPT-MDJ-0001", "auto::RPT-YB-0001"]
+        command_id: { type: string, description: "Idempotency key; also seeds the merged incident id." }
+    MergeResponse:
+      type: object
+      properties:
+        source_incident_ids:
+          type: array
+          items: { type: string }
+          description: "Superseded sources, sorted for a stable response."
+        new_incident_id: { type: string, example: "merge-03::merged" }
+        rule_version: { type: string }
+    LineageEntry:
+      type: object
+      properties:
+        parent_incident_id: { type: string }
+        child_incident_id: { type: string }
+        command_id: { type: string }
+        rule_version: { type: string }
+        created_at: { type: string, format: date-time }
+    LineageResponse:
+      type: object
+      properties:
+        incident_id: { type: string }
+        kind: { type: string, enum: [auto, manual] }
+        status: { type: string, enum: [active, superseded] }
+        rule_version: { type: string }
+        descended_from:
+          type: array
+          items: { $ref: "#/components/schemas/LineageEntry" }
+        superseded_into:
+          type: array
+          items: { $ref: "#/components/schemas/LineageEntry" }
+    ExplanationHop:
+      type: object
+      properties:
+        from_report_id: { type: string }
+        to_report_id: { type: string }
+        distance_m: { type: number, format: double }
+        time_diff_s: { type: integer, format: int64 }
+        rule_version: { type: string }
+    ExplanationResponse:
+      type: object
+      properties:
+        report_id: { type: string }
+        incident_id: { type: string }
+        incident_kind: { type: string, enum: [auto, manual] }
+        anchor_report_id: { type: string }
+        hops:
+          type: array
+          items: { $ref: "#/components/schemas/ExplanationHop" }
+    Error:
+      type: object
+      properties:
+        code:
+          type: string
+          description: Stable machine-readable error code.
+          enum:
+            - VALIDATION_INVALID_LONGITUDE
+            - VALIDATION_INVALID_LATITUDE
+            - VALIDATION_INVALID_TIMESTAMP
+            - VALIDATION_MISSING_FIELD
+            - VALIDATION_INVALID_PARTITION
+            - VALIDATION_INVALID_MERGE
+            - NOT_FOUND_REPORT
+            - NOT_FOUND_INCIDENT
+            - NOT_FOUND_EXPLANATION_PATH
+            - CONFLICT_INCIDENT_NOT_ACTIVE
+            - CONFLICT_MERGE_PROTECTED
+            - INTERNAL_DATABASE
+            - INTERNAL_MIGRATION
+            - INTERNAL_IO
+            - INTERNAL
+        message: { type: string }
