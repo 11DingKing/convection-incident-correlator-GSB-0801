@@ -94,6 +94,25 @@ fn build_seed_reports() -> Vec<SeedReport> {
             lat: YB_LAT,
             occurred_at: "2024-06-16T00:35:00+08:00",
         },
+        // 两个独立、未受保护的活动事件，用于演示 merge-03（齐齐哈尔、佳木斯，距离远、时间错开）
+        SeedReport {
+            id: "RPT-QQHR-0001",
+            source: "119-fire",
+            category: "tree_fall",
+            description: "齐齐哈尔市龙沙区树木倒伏",
+            lng: 123.951_8,
+            lat: 47.353_1,
+            occurred_at: "2024-06-16T01:10:00+08:00",
+        },
+        SeedReport {
+            id: "RPT-JMS-0001",
+            source: "12345-hotline",
+            category: "waterlogging",
+            description: "佳木斯市向阳区路段积水",
+            lng: 130.318_4,
+            lat: 46.799_7,
+            occurred_at: "2024-06-16T02:05:00+08:00",
+        },
     ]
 }
 
@@ -173,6 +192,18 @@ pub async fn seed_if_empty(repo: &Repository) -> AppResult<usize> {
         Utc::now(),
     )
     .await?;
+
+    // 4) 两个独立、未受保护的活动事件（用于 merge-03）
+    for rid in ["RPT-QQHR-0001", "RPT-JMS-0001"] {
+        let r = reports.iter().find(|x| x.id == rid).expect(rid);
+        let _ = crate::db::repository::create_incident_with_anchor(
+            repo.pool(),
+            r,
+            "corr-v1",
+            Utc::now(),
+        )
+        .await?;
+    }
 
     Ok(n)
 }

@@ -577,7 +577,7 @@ pub async fn batch_split(
     groups: &[Vec<String>],
     rule_version: &str,
     now: DateTime<Utc>,
-    idempotency_key: Option<&str>,
+    command_id: &str,
     idempotency_hash: Option<&str>,
 ) -> AppResult<BatchSplitOutcome> {
     let mut tx = pool.begin().await?;
@@ -763,8 +763,23 @@ pub async fn batch_split(
         });
     }
 
+    // 写拆分谱系（用于合并保护）
+    for inc in &new_incidents {
+        sqlx::query(
+            "INSERT OR IGNORE INTO split_lineage \
+                (source_incident_id, new_incident_id, command_id, created_at) \
+             VALUES (?, ?, ?, ?)",
+        )
+        .bind(&source_id)
+        .bind(&inc.id)
+        .bind(command_id)
+        .bind(to_rfc3339(now))
+        .execute(&mut *tx)
+        .await?;
+    }
+
     // 原子写入幂等记录（在同一事务内，body 已含新事件 ID）
-    if let (Some(key), Some(hash)) = (idempotency_key, idempotency_hash) {
+    if let Some(hash) = idempotency_hash {
         let new_views: Vec<serde_json::Value> = new_incidents
             .iter()
             .map(|inc| {
@@ -793,7 +808,7 @@ pub async fn batch_split(
                 (idempotency_key, request_hash, response_status, response_body, created_at) \
              VALUES (?, ?, 200, ?, ?)",
         )
-        .bind(key)
+        .bind(command_id)
         .bind(hash)
         .bind(&body)
         .bind(to_rfc3339(now))
@@ -807,4 +822,374 @@ pub async fn batch_split(
         source_incident_id: source_id,
         new_incidents,
     })
+}
+
+/// 合并结果。
+pub struct MergeOutcome {
+    pub new_incident: Incident,
+    pub source_incident_ids: Vec<String>,
+}
+
+/// 查询两个事件是否共享同一拆分来源（即它们由同一次 split 产生）。
+/// 返回 Some(source_incident_id, split_command_id) 表示受保护。
+pub async fn find_split_protection(
+    pool: &SqlitePool,
+    a: &str,
+    b: &str,
+) -> AppResult<Option<(String, String)>> {
+    let row: Option<(String, String)> = sqlx::query_as(
+        r"
+        SELECT la.source_incident_id, la.command_id
+        FROM split_lineage la
+        JOIN split_lineage lb
+          ON la.source_incident_id = lb.source_incident_id
+        WHERE la.new_incident_id = ? AND lb.new_incident_id = ?
+        LIMIT 1
+        ",
+    )
+    .bind(a)
+    .bind(b)
+    .fetch_optional(pool)
+    .await?;
+    Ok(row)
+}
+
+/// 在单个事务里合并多个活动事件：
+/// - 校验所有源事件存在且为 active；
+/// - 校验不存在拆分保护（任意两个事件共享同一 split 来源则拒绝）；
+/// - 选最早报告作为新事件锚点；
+/// - 源事件置 superseded，其活动关联作废；
+/// - 新事件中所有报告以 manual 留痕（相对新锚点的距离/时间差）；
+/// - 写入 incident_merges / merge_sources 审计；
+/// - 原子写入幂等记录（成功或失败均记录，保证乱序重放一致）。
+pub async fn merge_incidents(
+    pool: &SqlitePool,
+    command_id: &str,
+    incident_ids: &[String],
+    rule_version: &str,
+    now: DateTime<Utc>,
+    request_hash: &str,
+) -> AppResult<MergeOutcome> {
+    if incident_ids.len() < 2 {
+        return Err(DomainError::MissingField(
+            "incident_ids must contain at least 2".into(),
+        ));
+    }
+
+    let mut tx = pool.begin().await?;
+
+    // 加载并校验源事件
+    let mut source_incidents: Vec<Incident> = Vec::with_capacity(incident_ids.len());
+    for id in incident_ids {
+        let row = sqlx::query(
+            "SELECT id, anchor_report_id, created_at, status, superseded_at \
+             FROM incidents WHERE id = ?",
+        )
+        .bind(id)
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or_else(|| DomainError::IncidentNotFound(id.clone()))?;
+        let status: String = row.try_get("status")?;
+        if status != "active" {
+            return Err(DomainError::IncidentNotFound(format!(
+                "incident {id} is not active (status={status})"
+            )));
+        }
+        source_incidents.push(Incident {
+            id: row.try_get("id")?,
+            anchor_report_id: row.try_get("anchor_report_id")?,
+            created_at: parse_dt(row.try_get("created_at")?)?,
+            status: crate::domain::models::IncidentStatus::Active,
+            superseded_at: None,
+        });
+    }
+
+    // 拆分保护：任意两两检查
+    for i in 0..source_incidents.len() {
+        for j in (i + 1)..source_incidents.len() {
+            let a = &source_incidents[i];
+            let b = &source_incidents[j];
+            if let Some((_src, split_cmd)) =
+                find_split_protection_in_tx(&mut tx, &a.id, &b.id).await?
+            {
+                let err = DomainError::SplitProtectionViolation(split_cmd.clone());
+                record_merge_audit_error(
+                    &mut tx,
+                    command_id,
+                    rule_version,
+                    request_hash,
+                    &err,
+                    now,
+                    incident_ids,
+                )
+                .await?;
+                tx.commit().await?;
+                return Err(err);
+            }
+        }
+    }
+
+    // 收集所有源事件的活动报告
+    let mut all_reports: Vec<Report> = Vec::new();
+    for inc in &source_incidents {
+        let rows = sqlx::query(
+            r"
+            SELECT r.id, r.source, r.category, r.description, r.lng, r.lat,
+                   r.occurred_at, r.received_at
+            FROM correlations c
+            JOIN reports r ON r.id = c.report_id
+            WHERE c.incident_id = ? AND c.active = 1
+            ",
+        )
+        .bind(&inc.id)
+        .fetch_all(&mut *tx)
+        .await?;
+        for row in &rows {
+            all_reports.push(Report {
+                id: row.try_get("id")?,
+                source: row.try_get("source")?,
+                category: row.try_get("category")?,
+                description: row.try_get("description")?,
+                lng: row.try_get("lng")?,
+                lat: row.try_get("lat")?,
+                occurred_at: parse_dt(row.try_get("occurred_at")?)?,
+                received_at: parse_dt(row.try_get("received_at")?)?,
+            });
+        }
+    }
+    if all_reports.is_empty() {
+        return Err(DomainError::IncidentNotFound(
+            "no active reports in source incidents".into(),
+        ));
+    }
+
+    // 选最早报告作为新锚点
+    all_reports.sort_by(|a, b| {
+        a.occurred_at
+            .cmp(&b.occurred_at)
+            .then_with(|| a.id.cmp(&b.id))
+    });
+    let anchor = all_reports[0].clone();
+
+    // 创建新事件
+    let new_id = Uuid::new_v4().to_string();
+    sqlx::query(
+        "INSERT INTO incidents (id, anchor_report_id, created_at, status) \
+         VALUES (?, ?, ?, 'active')",
+    )
+    .bind(&new_id)
+    .bind(&anchor.id)
+    .bind(to_rfc3339(now))
+    .execute(&mut *tx)
+    .await?;
+
+    // 先作废源事件及其活动关联（必须在插入新关联前，避免违反部分唯一索引）
+    for inc in &source_incidents {
+        sqlx::query("UPDATE incidents SET status = 'superseded', superseded_at = ? WHERE id = ?")
+            .bind(to_rfc3339(now))
+            .bind(&inc.id)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query(
+            "UPDATE correlations SET active = 0, superseded_at = ? \
+             WHERE incident_id = ? AND active = 1",
+        )
+        .bind(to_rfc3339(now))
+        .bind(&inc.id)
+        .execute(&mut *tx)
+        .await?;
+    }
+
+    // 新事件关联：锚点 anchor，其余 manual，留痕距离/时间差
+    for r in &all_reports {
+        let (dist, delta, kind) = if r.id == anchor.id {
+            (0.0_f64, 0_i64, "anchor")
+        } else {
+            let d = crate::domain::geo::haversine_m(anchor.point()?, r.point()?);
+            let dt = (r.occurred_at - anchor.occurred_at).num_seconds().abs();
+            (d, dt, "manual")
+        };
+        sqlx::query(
+            "INSERT INTO correlations \
+                (incident_id, report_id, distance_meters, time_delta_seconds, \
+                 rule_version, match_kind, active, created_at) \
+             VALUES (?, ?, ?, ?, ?, ?, 1, ?)",
+        )
+        .bind(&new_id)
+        .bind(&r.id)
+        .bind(dist)
+        .bind(delta)
+        .bind(rule_version)
+        .bind(kind)
+        .bind(to_rfc3339(now))
+        .execute(&mut *tx)
+        .await?;
+    }
+
+    // 写审计：响应体必须完整（含 new_incident），保证重放反序列化成功
+    let resp_obj = serde_json::json!({
+        "command_id": command_id,
+        "new_incident_id": new_id,
+        "new_incident": {
+            "id": new_id,
+            "anchor_report_id": anchor.id,
+            "created_at": to_rfc3339(now),
+            "status": "active",
+            "superseded_at": null,
+            "report_count": all_reports.len(),
+        },
+        "source_incident_ids": incident_ids,
+        "rule_version": rule_version,
+        "status": "success",
+        "idempotency_replayed": false,
+    });
+    let resp_body =
+        serde_json::to_string(&resp_obj).map_err(|e| DomainError::Internal(e.to_string()))?;
+
+    sqlx::query(
+        "INSERT OR IGNORE INTO incident_merges \
+            (command_id, new_incident_id, rule_version, status, error_code, \
+             request_hash, response_body, created_at) \
+         VALUES (?, ?, ?, 'success', NULL, ?, ?, ?)",
+    )
+    .bind(command_id)
+    .bind(&new_id)
+    .bind(rule_version)
+    .bind(request_hash)
+    .bind(&resp_body)
+    .bind(to_rfc3339(now))
+    .execute(&mut *tx)
+    .await?;
+
+    for (pos, sid) in incident_ids.iter().enumerate() {
+        sqlx::query(
+            "INSERT OR IGNORE INTO merge_sources (command_id, source_incident_id, position) \
+             VALUES (?, ?, ?)",
+        )
+        .bind(command_id)
+        .bind(sid)
+        .bind(i64::try_from(pos).unwrap_or(0))
+        .execute(&mut *tx)
+        .await?;
+    }
+
+    // 同步写通用幂等表（供重复请求快速命中）
+    sqlx::query(
+        "INSERT OR IGNORE INTO idempotency_keys \
+            (idempotency_key, request_hash, response_status, response_body, created_at) \
+         VALUES (?, ?, 200, ?, ?)",
+    )
+    .bind(command_id)
+    .bind(request_hash)
+    .bind(&resp_body)
+    .bind(to_rfc3339(now))
+    .execute(&mut *tx)
+    .await?;
+
+    tx.commit().await?;
+
+    Ok(MergeOutcome {
+        new_incident: Incident {
+            id: new_id,
+            anchor_report_id: anchor.id,
+            created_at: now,
+            status: crate::domain::models::IncidentStatus::Active,
+            superseded_at: None,
+        },
+        source_incident_ids: incident_ids.to_vec(),
+    })
+}
+
+async fn find_split_protection_in_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    a: &str,
+    b: &str,
+) -> AppResult<Option<(String, String)>> {
+    let row: Option<(String, String)> = sqlx::query_as(
+        r"
+        SELECT la.source_incident_id, la.command_id
+        FROM split_lineage la
+        JOIN split_lineage lb
+          ON la.source_incident_id = lb.source_incident_id
+        WHERE la.new_incident_id = ? AND lb.new_incident_id = ?
+        LIMIT 1
+        ",
+    )
+    .bind(a)
+    .bind(b)
+    .fetch_optional(&mut **tx)
+    .await?;
+    Ok(row)
+}
+
+async fn record_merge_audit_error(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    command_id: &str,
+    rule_version: &str,
+    request_hash: &str,
+    err: &DomainError,
+    now: DateTime<Utc>,
+    incident_ids: &[String],
+) -> AppResult<()> {
+    let err_body = serde_json::json!({
+        "error_code": err.code().as_str(),
+        "message": err.to_string(),
+        "command_id": command_id,
+        "status": "error",
+    });
+    let body_str =
+        serde_json::to_string(&err_body).map_err(|e| DomainError::Internal(e.to_string()))?;
+    sqlx::query(
+        "INSERT OR IGNORE INTO incident_merges \
+            (command_id, new_incident_id, rule_version, status, error_code, \
+             request_hash, response_body, created_at) \
+         VALUES (?, NULL, ?, 'error', ?, ?, ?, ?)",
+    )
+    .bind(command_id)
+    .bind(rule_version)
+    .bind(err.code().as_str())
+    .bind(request_hash)
+    .bind(&body_str)
+    .bind(to_rfc3339(now))
+    .execute(&mut **tx)
+    .await?;
+    for (pos, sid) in incident_ids.iter().enumerate() {
+        sqlx::query(
+            "INSERT OR IGNORE INTO merge_sources (command_id, source_incident_id, position) \
+             VALUES (?, ?, ?)",
+        )
+        .bind(command_id)
+        .bind(sid)
+        .bind(i64::try_from(pos).unwrap_or(0))
+        .execute(&mut **tx)
+        .await?;
+    }
+    // 同步写幂等表，状态 409
+    sqlx::query(
+        "INSERT OR IGNORE INTO idempotency_keys \
+            (idempotency_key, request_hash, response_status, response_body, created_at) \
+         VALUES (?, ?, 409, ?, ?)",
+    )
+    .bind(command_id)
+    .bind(request_hash)
+    .bind(&body_str)
+    .bind(to_rfc3339(now))
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
+}
+
+/// 读取合并审计记录（成功/失败均返回）。
+pub async fn get_merge_audit(
+    pool: &SqlitePool,
+    command_id: &str,
+) -> AppResult<Option<(String, Option<String>, String, String)>> {
+    let row: Option<(String, Option<String>, String, String)> = sqlx::query_as(
+        "SELECT status, error_code, rule_version, response_body \
+         FROM incident_merges WHERE command_id = ?",
+    )
+    .bind(command_id)
+    .fetch_optional(pool)
+    .await?;
+    Ok(row)
 }

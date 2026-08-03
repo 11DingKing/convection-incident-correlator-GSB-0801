@@ -4,8 +4,8 @@ use crate::api::idempotency;
 use crate::domain::error::AppResult;
 use crate::service::{
     AppState, AutoCorrelateResponse, CandidateResponse, CorrelationView, CreateReport,
-    ExplanationResponse, IncidentDetail, IncidentView, ManualMergeRequest, ReportView,
-    SplitBatchRequest, SplitBatchResponse, SplitRequest,
+    ExplanationResponse, IncidentDetail, IncidentView, ManualMergeRequest, MergeBatchRequest,
+    MergeBatchResponse, ReportView, SplitBatchRequest, SplitBatchResponse, SplitRequest,
 };
 use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode};
@@ -244,15 +244,27 @@ pub async fn post_merge(
 )]
 pub async fn post_split_batch(
     State(state): State<AppState>,
-    headers: HeaderMap,
     Json(req): Json<SplitBatchRequest>,
 ) -> AppResult<Json<SplitBatchResponse>> {
-    let body_bytes = serde_json::to_vec(&req)
-        .map_err(|e| crate::domain::error::DomainError::Internal(e.to_string()))?;
-    let body_hash = idempotency::hash_body(&body_bytes);
-    let key = idempotency_key(&headers);
-    let view = state.split_batch(&req, key, &body_hash, Utc::now()).await?;
+    let view = state.split_batch(&req, Utc::now()).await?;
     Ok(Json(view))
+}
+
+#[utoipa::path(
+    post,
+    path = "/api/incidents/merge-batch",
+    request_body = MergeBatchRequest,
+    responses(
+        (status = 200, body = MergeBatchResponse),
+        (status = 404, description = "源事件不存在或非活动"),
+        (status = 409, description = "拆分保护：事件由同一次拆分产生 / 幂等冲突")
+    )
+)]
+pub async fn post_merge_batch(
+    State(state): State<AppState>,
+    Json(req): Json<MergeBatchRequest>,
+) -> Result<Json<MergeBatchResponse>, crate::service::MergeReplay> {
+    state.merge_incidents(&req, Utc::now()).await.map(Json)
 }
 
 fn build_cached(status: u16, body: String) -> Response {
@@ -276,5 +288,6 @@ pub fn routes() -> axum::Router<AppState> {
         .route("/api/correlate", post(run_correlate))
         .route("/api/incidents/split", post(post_split))
         .route("/api/incidents/split-batch", post(post_split_batch))
+        .route("/api/incidents/merge-batch", post(post_merge_batch))
         .route("/api/incidents/merge", post(post_merge))
 }

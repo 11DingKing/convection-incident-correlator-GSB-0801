@@ -18,6 +18,7 @@ pub enum ErrorCode {
     ReportAlreadyExists,
     ReportAlreadyAssigned,
     SplitLockConflict,
+    SplitProtectionViolation,
     IdempotencyConflict,
     DatabaseError,
     InternalError,
@@ -36,6 +37,7 @@ impl ErrorCode {
             Self::ReportAlreadyExists => "REPORT_ALREADY_EXISTS",
             Self::ReportAlreadyAssigned => "REPORT_ALREADY_ASSIGNED",
             Self::SplitLockConflict => "SPLIT_LOCK_CONFLICT",
+            Self::SplitProtectionViolation => "SPLIT_PROTECTION_VIOLATION",
             Self::IdempotencyConflict => "IDEMPOTENCY_CONFLICT",
             Self::DatabaseError => "DATABASE_ERROR",
             Self::InternalError => "INTERNAL_ERROR",
@@ -52,6 +54,7 @@ impl ErrorCode {
             Self::ReportAlreadyExists
             | Self::ReportAlreadyAssigned
             | Self::SplitLockConflict
+            | Self::SplitProtectionViolation
             | Self::IdempotencyConflict => StatusCode::CONFLICT,
             Self::DatabaseError | Self::InternalError => StatusCode::INTERNAL_SERVER_ERROR,
         }
@@ -84,6 +87,8 @@ pub enum DomainError {
     ReportAlreadyAssigned(String),
     #[error("report is locked out of incident by prior manual split")]
     SplitLockConflict,
+    #[error("incidents cannot be merged: they were produced by the same split (command: {0})")]
+    SplitProtectionViolation(String),
     #[error("idempotency key reused with different request body")]
     IdempotencyConflict,
     #[error("database error: {0}")]
@@ -105,6 +110,7 @@ impl DomainError {
             Self::ReportAlreadyExists(_) => ErrorCode::ReportAlreadyExists,
             Self::ReportAlreadyAssigned(_) => ErrorCode::ReportAlreadyAssigned,
             Self::SplitLockConflict => ErrorCode::SplitLockConflict,
+            Self::SplitProtectionViolation(_) => ErrorCode::SplitProtectionViolation,
             Self::IdempotencyConflict => ErrorCode::IdempotencyConflict,
             Self::Database(_) => ErrorCode::DatabaseError,
             Self::Internal(_) => ErrorCode::InternalError,

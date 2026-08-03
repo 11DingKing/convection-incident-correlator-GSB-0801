@@ -154,6 +154,8 @@ pub struct SplitRequest {
 /// 是新事件包含的报告 ID 列表（组内最早报告自动成为锚点）。
 #[derive(Debug, Deserialize, Serialize, ToSchema)]
 pub struct SplitBatchRequest {
+    /// 幂等命令 ID（如 split-01），同时写入 split_lineage.command_id 供审计。
+    pub command_id: String,
     pub source_incident_id: String,
     pub groups: Vec<Vec<String>>,
 }
@@ -163,6 +165,32 @@ pub struct SplitBatchResponse {
     pub source_incident_id: String,
     pub source_status: String,
     pub new_incidents: Vec<IncidentView>,
+    pub idempotency_replayed: bool,
+}
+
+/// 事件合并请求：把多个活动事件合并为一个新事件。
+#[derive(Debug, Deserialize, Serialize, ToSchema)]
+pub struct MergeBatchRequest {
+    /// 幂等命令 ID（如 merge-02、merge-03），同时作为审计 command_id。
+    pub command_id: String,
+    /// 要合并的源事件 ID（至少 2 个，必须都是 active）。
+    pub incident_ids: Vec<String>,
+}
+
+#[derive(Debug, Deserialize, Serialize, ToSchema)]
+pub struct MergeAuditSource {
+    pub source_incident_id: String,
+    pub position: i64,
+}
+
+#[derive(Debug, Deserialize, Serialize, ToSchema)]
+pub struct MergeBatchResponse {
+    pub command_id: String,
+    pub new_incident_id: String,
+    pub new_incident: IncidentView,
+    pub source_incident_ids: Vec<String>,
+    pub rule_version: String,
+    pub status: String,
     pub idempotency_replayed: bool,
 }
 
@@ -557,20 +585,20 @@ impl AppState {
     pub async fn split_batch(
         &self,
         req: &SplitBatchRequest,
-        idempotency_key: Option<&str>,
-        idempotency_hash: &str,
         now: DateTime<Utc>,
     ) -> AppResult<SplitBatchResponse> {
         let _guard = self.correlation_lock.lock().await;
 
-        // 锁内再检查一次幂等（双重检查）
-        if let Some(key) = idempotency_key {
-            if let Some((stored_hash, _status, body)) = self.repo.get_idempotency(key).await? {
-                if stored_hash == idempotency_hash {
-                    return parse_split_batch_response(&body, true);
-                }
-                return Err(DomainError::IdempotencyConflict);
+        let idempotency_hash = idempotency_hash_of(req)?;
+
+        // 锁内再检查一次幂等（双重检查），命中则直接重放
+        if let Some((stored_hash, _status, body)) =
+            self.repo.get_idempotency(&req.command_id).await?
+        {
+            if stored_hash == idempotency_hash {
+                return parse_split_batch_response(&body, true);
             }
+            return Err(DomainError::IdempotencyConflict);
         }
 
         let outcome = crate::db::repository::batch_split(
@@ -579,8 +607,8 @@ impl AppState {
             &req.groups,
             &self.rule.version,
             now,
-            idempotency_key,
-            Some(idempotency_hash),
+            &req.command_id,
+            Some(&idempotency_hash),
         )
         .await?;
 
@@ -604,6 +632,69 @@ impl AppState {
             new_incidents: new_views,
             idempotency_replayed: false,
         })
+    }
+
+    /// 事件合并。持关联互斥锁；命令 ID 同时作为幂等键和审计 command_id。
+    /// 成功：创建新事件、源事件 superseded、写入审计；
+    /// 失败（拆分保护）：写入错误审计并返回稳定错误码；
+    /// 乱序重放：从幂等记录返回首次结果（成功或错误）。
+    pub async fn merge_incidents(
+        &self,
+        req: &MergeBatchRequest,
+        now: DateTime<Utc>,
+    ) -> Result<MergeBatchResponse, MergeReplay> {
+        let _guard = self.correlation_lock.lock().await;
+
+        let idempotency_hash = idempotency_hash_of(req)?;
+
+        // 锁内双重检查：命中则重放（成功或失败）
+        if let Some((stored_hash, status, body)) =
+            self.repo.get_idempotency(&req.command_id).await?
+        {
+            if stored_hash != idempotency_hash {
+                return Err(MergeReplay::Error(DomainError::IdempotencyConflict));
+            }
+            return parse_merge_replay(&body, status, true);
+        }
+
+        match crate::db::repository::merge_incidents(
+            self.repo.pool(),
+            &req.command_id,
+            &req.incident_ids,
+            &self.rule.version,
+            now,
+            &idempotency_hash,
+        )
+        .await
+        {
+            Ok(outcome) => {
+                let members = self
+                    .repo
+                    .list_incident_reports(&outcome.new_incident.id)
+                    .await?;
+                let view = IncidentView {
+                    id: outcome.new_incident.id.clone(),
+                    anchor_report_id: outcome.new_incident.anchor_report_id,
+                    created_at: to_rfc3339(outcome.new_incident.created_at),
+                    status: "active".to_owned(),
+                    superseded_at: None,
+                    report_count: members.len(),
+                };
+                Ok(MergeBatchResponse {
+                    command_id: req.command_id.clone(),
+                    new_incident_id: outcome.new_incident.id,
+                    new_incident: view,
+                    source_incident_ids: outcome.source_incident_ids,
+                    rule_version: self.rule.version.clone(),
+                    status: "success".to_owned(),
+                    idempotency_replayed: false,
+                })
+            }
+            Err(e) => {
+                // 仓储已在事务内写入错误审计和幂等记录；直接返回错误。
+                Err(MergeReplay::Error(e))
+            }
+        }
     }
 
     pub async fn split(&self, req: &SplitRequest, now: DateTime<Utc>) -> AppResult<IncidentView> {
@@ -694,4 +785,69 @@ fn parse_split_batch_response(body: &str, replayed: bool) -> AppResult<SplitBatc
         .map_err(|e| DomainError::Internal(format!("corrupt idempotency payload: {e}")))?;
     resp.idempotency_replayed = replayed;
     Ok(resp)
+}
+
+/// 合并命令重放结果：成功响应或领域错误（重放时仍返回首次的错误码）。
+pub enum MergeReplay {
+    Error(DomainError),
+}
+
+impl From<DomainError> for MergeReplay {
+    fn from(e: DomainError) -> Self {
+        MergeReplay::Error(e)
+    }
+}
+
+impl axum::response::IntoResponse for MergeReplay {
+    fn into_response(self) -> axum::response::Response {
+        match self {
+            Self::Error(e) => e.into_response(),
+        }
+    }
+}
+
+fn idempotency_hash_of<T: Serialize>(value: &T) -> AppResult<String> {
+    let bytes = serde_json::to_vec(value).map_err(|e| DomainError::Internal(e.to_string()))?;
+    Ok(crate::api::idempotency::hash_body(&bytes))
+}
+
+fn parse_merge_replay(
+    body: &str,
+    status: u16,
+    replayed: bool,
+) -> Result<MergeBatchResponse, MergeReplay> {
+    // 成功响应 (200)
+    if status == 200 {
+        let mut resp: MergeBatchResponse = serde_json::from_str(body).map_err(|e| {
+            MergeReplay::Error(DomainError::Internal(format!(
+                "corrupt merge idempotency payload: {e}"
+            )))
+        })?;
+        resp.idempotency_replayed = replayed;
+        return Ok(resp);
+    }
+    // 错误响应：解析 error_code 并重建稳定错误
+    let v: serde_json::Value = serde_json::from_str(body).map_err(|e| {
+        MergeReplay::Error(DomainError::Internal(format!(
+            "corrupt merge error payload: {e}"
+        )))
+    })?;
+    let code = v
+        .get("error_code")
+        .and_then(|c| c.as_str())
+        .unwrap_or("INTERNAL_ERROR");
+    let message = v
+        .get("message")
+        .and_then(|m| m.as_str())
+        .unwrap_or("replayed error")
+        .to_owned();
+    let err = match code {
+        "SPLIT_PROTECTION_VIOLATION" => DomainError::SplitProtectionViolation(message),
+        "IDEMPOTENCY_CONFLICT" => DomainError::IdempotencyConflict,
+        "INCIDENT_NOT_FOUND" => DomainError::IncidentNotFound(message),
+        "REPORT_NOT_FOUND" => DomainError::ReportNotFound(message),
+        "MISSING_FIELD" => DomainError::MissingField(message),
+        _ => DomainError::Internal(message),
+    };
+    Err(MergeReplay::Error(err))
 }
